@@ -13,8 +13,9 @@ back. It subclasses `nn.Module` only so `ComponentsManager` can place it.
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 import torch
 import torch.nn.functional as F
@@ -23,6 +24,7 @@ from torch import nn
 
 from .config import DEFAULT_MODEL_ROOT, H3Config
 from .quantization import NVFP4Linear, parse_quant_marker
+from .vision_encoder import H3VisionEncoder, num_image_tokens
 
 
 TEXT_ENCODER_NAME = H3Config().text_encoder
@@ -49,6 +51,17 @@ ROPE_THETA = 5_000_000.0
 RMS_NORM_EPS = 1e-6
 VOCAB_SIZE = 151936
 EXPECTED_QUANT_MARKERS = 351  # 350 NVFP4 linears + one INT8 token embedding
+
+# Qwen3-VL's vision markers (already in the released tokenizer vocabulary).
+VISION_START = 151652
+VISION_END = 151653
+IMAGE_PAD = 151655
+VIDEO_TAG, TEXT_TAG = 0, 1
+# The vision tower blocks whose merged features feed the decoder (DeepStack):
+# the tower's own layers 8/16/24, injected into the *decoder's* first three
+# layers (0/1/2), exactly as Qwen3-VL and ComfyUI's port do it.
+VISION_DEEPSTACK_LAYERS = (8, 16, 24)
+MROPE_DIMS = (24, 20, 20)
 
 
 class _RMSNorm(nn.Module):
@@ -171,6 +184,14 @@ class H3TextEncoder(nn.Module):
         self.tokenizer.add_special_tokens({"additional_special_tokens": list(MINIMAX_EXTRA_TOKENS)})
         self.current_layer: int | None = None
         self._loaded = True
+        self._vision: H3VisionEncoder | None = None
+
+    @property
+    def vision(self) -> H3VisionEncoder:
+        """The Qwen3-VL vision tower, created lazily on the first keyframe request."""
+        if self._vision is None:
+            self._vision = H3VisionEncoder(self.checkpoint, device=self.device)
+        return self._vision
 
     # -- ComponentsManager surface ----------------------------------------
 
@@ -178,6 +199,8 @@ class H3TextEncoder(nn.Module):
         """Follow the requested device; quantized layers are staged per call."""
         device = args[0] if args else kwargs.get("device", self.device)
         self.device = torch.device(device)
+        if self._vision is not None:
+            self._vision.to(self.device)
         return self
 
     def get_memory_footprint(self) -> int:
@@ -186,6 +209,8 @@ class H3TextEncoder(nn.Module):
     def load(self, device: str | torch.device) -> "H3TextEncoder":
         """Select the execution device; layers stream from CPU on each encode."""
         self.device = torch.device(device)
+        if self._vision is not None:
+            self._vision.load(self.device)
         self._loaded = True
         return self
 
@@ -205,7 +230,9 @@ class H3TextEncoder(nn.Module):
     def _embed(self, input_ids: torch.Tensor) -> torch.Tensor:
         import comfy_kitchen
 
-        ids = input_ids.reshape(-1)
+        # The token embedding stays on host RAM; the ids may arrive on either
+        # device (the fl2va presentation builds them on the execution device).
+        ids = input_ids.reshape(-1).to(self._embedding_qdata.device)
         qrows = self._embedding_qdata[ids].to(self.device)
         scales = self._embedding_scales[ids].to(self.device)
         return comfy_kitchen.dequantize_int8_simple(qrows, scales).to(self.dtype).unsqueeze(0)
@@ -232,32 +259,129 @@ class H3TextEncoder(nn.Module):
             dim=-1,
         ).reshape(1, 1, sequence, half, 2, 2)
 
+    def build_presentation(self, prompt: str, images: Sequence[torch.Tensor]):
+        """Tokenize MiniMax-H3's fl2va presentation and run the vision tower.
+
+        Presentation: ``"<Picture i>: " <|vision_start|> <image_pad>*N
+        <|vision_end|>`` per keyframe, then the prompt verbatim.  Vision rows
+        (the pads and both flanking markers) carry modality tag 0; text rows
+        carry tag 1 — the same widening ComfyUI applies to ``embeds_info``.
+        """
+        if self.tokenizer is None:
+            raise RuntimeError("Qwen3-VL tokenizer has been unloaded")
+        merged, deepstack, grids = self.vision.encode(images)
+        ids: list[int] = []
+        tags: list[int] = []
+        spans: list[tuple[int, int]] = []
+        for index, grid in enumerate(grids):
+            label = self.tokenizer(f"<Picture {index + 1}>: ", add_special_tokens=False)["input_ids"]
+            count = num_image_tokens(grid)
+            ids += label + [VISION_START] + [IMAGE_PAD] * count + [VISION_END]
+            tags += [TEXT_TAG] * len(label) + [VIDEO_TAG] * (count + 2)
+            # The mrope spans and the injected-embedding mask cover the image
+            # pads only: the flanking markers are ordinary text rows whose
+            # rotary positions stay sequential (as in Qwen3-VL and ComfyUI).
+            # After this line len(ids) sits past <|vision_end|>, so the first
+            # pad is len(ids) - count - 1.
+            spans.append((len(ids) - count - 1, count))
+        prompt_ids = self.tokenizer(prompt, add_special_tokens=False)["input_ids"]
+        ids += prompt_ids
+        tags += [TEXT_TAG] * len(prompt_ids)
+        mask = torch.zeros(len(ids), dtype=torch.bool, device=self.device)
+        for start, count in spans:
+            mask[start:start + count] = True
+        return {
+            "input_ids": torch.tensor(ids, dtype=torch.long, device=self.device),
+            "token_tags": torch.tensor(tags, dtype=torch.long, device="cpu"),
+            "spans": spans,
+            "grids": grids,
+            "merged": merged,
+            "deepstack": deepstack,
+            "mask": mask,
+        }
+
+    def _mrope_matrix(self, sequence: int, spans, grids) -> torch.Tensor:
+        """Qwen3-VL interleaved MRoPE matrix for a presentation with images."""
+        device = self.device
+        position_ids = torch.zeros((3, sequence), device=device)
+        if spans and spans[0][0] > 0:
+            position_ids[:, :spans[0][0]] = torch.arange(spans[0][0], device=device)
+        offset = 0
+        for (start, size), grid in zip(spans, grids):
+            t, h, w = (int(v) for v in grid[0].tolist())
+            len_max = max(t, h, w) // 2
+            end = start + size
+            next_start = len_max + start
+            position_ids[:, end:] = torch.arange(
+                next_start + offset, next_start + (sequence - end) + offset, device=device
+            )
+            position_ids[0, start:end] = start + offset
+            max_h = h // 2
+            rows = torch.arange(start + offset, start + offset + max_h, device=device)
+            position_ids[1, start:end] = rows.unsqueeze(1).repeat(1, math.ceil(size / max_h)).flatten()[:size]
+            max_w = w // 2
+            cols = torch.arange(start + offset, start + offset + max_w, device=device)
+            position_ids[2, start:end] = cols.unsqueeze(0).repeat(math.ceil(size / max_w), 1).flatten()[:size]
+            offset += len_max - size
+
+        dimensions = torch.arange(0, HEAD_DIM, 2, device=device, dtype=torch.float32)
+        inverse_frequency = ROPE_THETA ** (-dimensions / HEAD_DIM)
+        freqs = position_ids[:, :, None] * inverse_frequency[None, None, :]
+        interleaved = freqs[0].clone()
+        for axis, offset_dim in ((1, 1), (2, 2)):
+            length = MROPE_DIMS[axis] * 3
+            interleaved[:, offset_dim:length:3] = freqs[axis][:, offset_dim:length:3]
+        angles = torch.cat((interleaved, interleaved), dim=-1)[None, None]
+        cosine, sine = angles.cos(), angles.sin()
+        half = sine.shape[-1] // 2
+        return torch.stack(
+            (cosine[..., :half], -sine[..., half:], sine[..., :half], cosine[..., half:]),
+            dim=-1,
+        ).reshape(1, 1, sequence, half, 2, 2)
+
     @torch.inference_mode()
-    def encode(self, prompt: str) -> dict[str, Any]:
+    def encode(self, prompt: str, images: Sequence[torch.Tensor] | None = None) -> dict[str, Any]:
         if not self._loaded or self.tokenizer is None:
             raise RuntimeError("Qwen3-VL encoder has been unloaded")
+        if images:
+            presentation = self.build_presentation(prompt, images)
+            return self.encode_ids(presentation["input_ids"], visual=presentation)
         return self.encode_ids(self.tokenize(prompt))
 
     @torch.inference_mode()
-    def encode_ids(self, token_ids: torch.Tensor) -> dict[str, Any]:
+    def encode_ids(self, token_ids: torch.Tensor, visual: dict[str, Any] | None = None) -> dict[str, Any]:
         if not self._loaded:
             raise RuntimeError("Qwen3-VL encoder has been unloaded")
         with torch.inference_mode():
             hidden = self._embed(token_ids)
-            rope_matrix = self._rope_matrix(hidden.shape[1])
+            if visual is not None:
+                hidden[0, visual["mask"]] = torch.cat(visual["merged"], dim=0).to(hidden.dtype)
+                rope_matrix = self._mrope_matrix(hidden.shape[1], visual["spans"], visual["grids"])
+            else:
+                rope_matrix = self._rope_matrix(hidden.shape[1])
             for index in range(NUM_LAYERS):
                 self.current_layer = index
                 layer = self._load_layer(index)
                 hidden = layer(hidden, rope_matrix)
+                if visual is not None and index < len(visual["deepstack"]):
+                    # DeepStack: the vision blocks 8/16/24 features land on the
+                    # decoder's first three layers (0/1/2), at the pad rows.
+                    hidden[0, visual["mask"]] = hidden[0, visual["mask"]] + torch.cat(
+                        visual["deepstack"][index], dim=0
+                    ).to(hidden.dtype)
                 del layer
             self.current_layer = None
+            tags = visual["token_tags"] if visual is not None else torch.ones(
+                hidden.shape[1], dtype=torch.long, device="cpu"
+            )
             return {
                 "embeddings": hidden,
-                "token_tags": torch.ones(hidden.shape[1], dtype=torch.long, device=hidden.device),
+                "token_tags": tags,
                 "input_ids": token_ids,
                 "encoder": self.checkpoint.name,
                 "quantization": "nvfp4_awq",
                 "layers_executed": NUM_LAYERS,
+                "workflow": "fl2va" if visual is not None else "t2va",
             }
 
     # -- lifecycle ---------------------------------------------------------

@@ -392,6 +392,178 @@ class ViT3DDecoder(nn.Module):
         )
 
 
+class CausalConv3d(nn.Module):
+    """The encoder's causal 3D conv: reflect spatial, front-only temporal pad.
+
+    Mirrors ComfyUI's ``CausalConv3d``: the temporal taps are zero-padded at
+    the front only, so each new frame only attends to itself and the past. A
+    single frame keeps the current (last) tap alone — ComfyUI's
+    ``autopad="causal_zero"`` truncation — instead of convolving a padded
+    stack of zeros. Encoder weights are dense fp32 in the checkpoint.
+    """
+
+    def __init__(self, state: dict[str, torch.Tensor], prefix: str, stride: tuple[int, int, int] = (1, 1, 1)) -> None:
+        super().__init__()
+
+        def key(name: str) -> str:
+            return f"{prefix}.{name}" if prefix else name
+
+        self.register_buffer("weight", _pop(state, key("weight")).contiguous(), persistent=False)
+        bias = state.pop(key("bias"), None)
+        self.register_buffer("bias", bias.contiguous() if bias is not None else None, persistent=False)
+        self.stride = stride
+
+    def forward(self, inputs: torch.Tensor) -> torch.Tensor:
+        kernel_t = self.weight.shape[2]
+        weight = self.weight.to(device=inputs.device, dtype=inputs.dtype)
+        bias = self.bias.to(device=inputs.device, dtype=inputs.dtype) if self.bias is not None else None
+        pad_h, pad_w = (self.weight.shape[3] - 1) // 2, (self.weight.shape[4] - 1) // 2
+        if inputs.shape[2] == 1 and kernel_t > 1:
+            # A single frame keeps the current (last) temporal tap alone
+            # (ComfyUI's autopad="causal_zero" truncation), but the spatial
+            # reflect padding still applies.
+            weight = weight[:, :, -1:, :, :]
+            if pad_h or pad_w:
+                inputs = F.pad(inputs, (pad_w, pad_w, pad_h, pad_h, 0, 0), mode="reflect")
+            return F.conv3d(inputs, weight, bias, stride=self.stride)
+        if pad_h or pad_w:
+            inputs = F.pad(inputs, (pad_w, pad_w, pad_h, pad_h, 0, 0), mode="reflect")
+        front = kernel_t - 1
+        if front:
+            # (W, H, T) order: front zeros on the temporal axis only.
+            inputs = F.pad(inputs, (0, 0, 0, 0, front, 0), mode="constant")
+        return F.conv3d(inputs, weight, bias, stride=self.stride)
+
+
+class TemporalIsolatedGroupNorm(nn.Module):
+    """GroupNorm whose statistics are computed per frame (time folded to batch)."""
+
+    def __init__(self, state: dict[str, torch.Tensor], prefix: str, *, num_groups: int = 32, eps: float = 1e-6) -> None:
+        super().__init__()
+        self.num_groups, self.eps = num_groups, eps
+        self.register_buffer("weight", _pop(state, f"{prefix}.weight").contiguous(), persistent=False)
+        self.register_buffer("bias", _pop(state, f"{prefix}.bias").contiguous(), persistent=False)
+
+    def forward(self, inputs: torch.Tensor) -> torch.Tensor:
+        weight = self.weight.to(device=inputs.device, dtype=inputs.dtype)
+        bias = self.bias.to(device=inputs.device, dtype=inputs.dtype)
+        if inputs.ndim != 5:
+            return F.group_norm(inputs, self.num_groups, weight, bias, self.eps)
+        batch, channels, frames, height, width = inputs.shape
+        folded = inputs.permute(0, 2, 1, 3, 4).reshape(batch * frames, channels, 1, height, width)
+        normed = F.group_norm(folded, self.num_groups, weight, bias, self.eps)
+        return normed.view(batch, frames, channels, height, width).permute(0, 2, 1, 3, 4)
+
+
+def group_norm_3d(state: dict[str, torch.Tensor], prefix: str) -> TemporalIsolatedGroupNorm:
+    return TemporalIsolatedGroupNorm(state, prefix, num_groups=32, eps=1e-6)
+
+
+class ResnetBlock3D(nn.Module):
+    """The encoder's resnet block: norm + conv1, shortcut, norm + conv2 (+residual)."""
+
+    def __init__(self, state: dict[str, torch.Tensor], prefix: str, in_channels: int, out_channels: int) -> None:
+        super().__init__()
+        self.in_channels, self.out_channels = in_channels, out_channels
+        self.norm1 = group_norm_3d(state, f"{prefix}.norm1")
+        self.norm2 = group_norm_3d(state, f"{prefix}.norm2")
+        self.conv1 = CausalConv3d(state, f"{prefix}.conv1")
+        self.conv2 = CausalConv3d(state, f"{prefix}.conv2")
+        self.nin_shortcut = (
+            CausalConv3d(state, f"{prefix}.nin_shortcut") if in_channels != out_channels else None
+        )
+
+    def forward(self, inputs: torch.Tensor) -> torch.Tensor:
+        if self.nin_shortcut is not None:
+            residual = self.nin_shortcut(inputs)
+        else:
+            residual = inputs
+        hidden = F.silu(self.norm1(inputs), inplace=True)
+        hidden = self.conv1(hidden)
+        hidden = F.silu(self.norm2(hidden), inplace=True)
+        hidden = self.conv2(hidden)
+        return hidden + residual.to(hidden.dtype)
+
+
+class Downsample3D(nn.Module):
+    """The encoder's strided downsample (asymmetric spatial padding, stride 2)."""
+
+    def __init__(self, state: dict[str, torch.Tensor], prefix: str, time_stride: int, space_stride: int) -> None:
+        super().__init__()
+        self.conv = CausalConv3d(state, f"{prefix}.conv", stride=(time_stride, space_stride, space_stride))
+        self.space_stride = space_stride
+
+    def forward(self, inputs: torch.Tensor) -> torch.Tensor:
+        weight = self.conv.weight.to(device=inputs.device, dtype=inputs.dtype)
+        bias = (
+            self.conv.bias.to(device=inputs.device, dtype=inputs.dtype)
+            if self.conv.bias is not None
+            else None
+        )
+        if inputs.shape[2] == 1 and weight.shape[2] > 1:
+            # Same single-frame truncation as CausalConv3d: the stride-2
+            # temporal taps must not exceed the one frame.
+            weight = weight[:, :, -1:, :, :]
+        if self.space_stride == 2:
+            # ComfyUI's Downsample3D pads (left, right, top, bottom) = (0, 1, 0, 1)
+            # — one pixel right/bottom only, because the stride already halves.
+            pad_w, pad_h = (weight.shape[4] - 1) // 2, (weight.shape[3] - 1) // 2
+            inputs = F.pad(inputs, (0, pad_w, 0, pad_h, 0, 0), mode="reflect")
+            return F.conv3d(inputs, weight, bias, stride=self.conv.stride)
+        if weight.shape[2] > 1 and inputs.shape[2] > 1:
+            inputs = F.pad(inputs, (0, 0, 0, 0, weight.shape[2] - 1, 0), mode="constant")
+        return F.conv3d(inputs, weight, bias, stride=self.conv.stride)
+
+
+class EncoderFCN3D(nn.Module):
+    """The VAE's fully-convolutional causal 3D encoder (LightVAE layout)."""
+
+    def __init__(
+        self,
+        state: dict[str, torch.Tensor],
+        *,
+        ch: int = 128,
+        ch_mult: tuple[int, ...] = (1, 2, 2, 4, 4, 8),
+        space_down: tuple[int, ...] = (2, 2, 2, 2, 1, 1),
+        time_down: tuple[int, ...] = (1, 2, 2, 1, 1, 1),
+        num_res_blocks: int = 2,
+        in_channels: int = 3,
+        z_channels: int = 24,
+    ) -> None:
+        super().__init__()
+        self.num_levels = len(ch_mult)
+        block_mid = [ch * ch_mult[i] for i in range(self.num_levels)]
+        block_in = [block_mid[0]] + block_mid[:-1]
+
+        self.conv_in = CausalConv3d(state, "conv_in")
+        self.down = nn.ModuleList()
+        for level in range(self.num_levels):
+            level_modules = []
+            for index in range(num_res_blocks):
+                level_modules.append(
+                    ResnetBlock3D(
+                        state,
+                        f"down.{level}.block.{index}",
+                        in_channels=block_in[level] if index == 0 else block_mid[level],
+                        out_channels=block_mid[level],
+                    )
+                )
+            if space_down[level] * time_down[level] > 1:
+                level_modules.append(
+                    Downsample3D(state, f"down.{level}.downsample", time_stride=time_down[level], space_stride=space_down[level])
+                )
+            self.down.append(nn.ModuleList(level_modules))
+        self.norm_out = group_norm_3d(state, "norm_out")
+        self.conv_out = CausalConv3d(state, "conv_out")
+
+    def forward(self, inputs: torch.Tensor) -> torch.Tensor:
+        hidden = self.conv_in(inputs)
+        for level_modules in self.down:
+            for module in level_modules:
+                hidden = module(hidden)
+        return self.conv_out(F.silu(self.norm_out(hidden), inplace=True))
+
+
 class H3VideoVAE(nn.Module):
     """Checkpoint-native INT8-convrot video VAE with its own tiling strategy."""
 
@@ -428,7 +600,18 @@ class H3VideoVAE(nn.Module):
         self.device = torch.device(device)
         self.compute_dtype = compute_dtype
 
-        # Encoder weights are unused on the generation path; keep only the decoder.
+        # The encoder path (fl2va keyframes) rides in the same checkpoint as
+        # dense fp32 weights; the decoder and quant_conv stay as before.
+        encoder_state = {
+            key[len("encoder.") :]: value
+            for key, value in state.items()
+            if key.startswith("encoder.")
+        }
+        quant_conv_state = {
+            key[len("quant_conv.") :]: value
+            for key, value in state.items()
+            if key.startswith("quant_conv.")
+        }
         decoder_state = {
             key: value
             for key, value in state.items()
@@ -475,6 +658,16 @@ class H3VideoVAE(nn.Module):
         )
         if decoder_state:
             raise ValueError(f"Unexpected tensors in video VAE decoder: {sorted(decoder_state)[:10]}")
+        if encoder_state:
+            self.encoder = EncoderFCN3D(encoder_state)
+            self.quant_conv = CausalConv3d(quant_conv_state, "")
+        else:
+            self.encoder = None
+            self.quant_conv = None
+        if encoder_state:
+            raise ValueError(f"Unexpected tensors in video VAE encoder: {sorted(encoder_state)[:10]}")
+        if quant_conv_state:
+            raise ValueError(f"Unexpected tensors in video VAE quant_conv: {sorted(quant_conv_state)[:10]}")
         self.to(self.device)
 
     @classmethod
@@ -495,11 +688,9 @@ class H3VideoVAE(nn.Module):
             raise RuntimeError("The INT8-convrot MiniMax H3 video VAE requires CUDA")
         with safe_open(str(checkpoint), framework="pt", device="cpu") as handle:
             metadata = handle.metadata() or {}
-            state = {
-                key: handle.get_tensor(key)
-                for key in handle.keys()
-                if not key.startswith("encoder.") and not key.startswith("quant_conv.")
-            }
+            # Encoder + quant_conv ride in the same file (dense fp32); the
+            # constructor splits them out of the state dict.
+            state = {key: handle.get_tensor(key) for key in handle.keys()}
         return cls(
             state,
             metadata,
@@ -756,6 +947,56 @@ class H3VideoVAE(nn.Module):
                 dec_overlap = None
             del clip_dec, clip_z
         return dec
+
+    # -- encoding -----------------------------------------------------------
+
+    def _normalize_pixels(self, pixels: torch.Tensor) -> torch.Tensor:
+        """[0, 1] pixels -> ImageNet-normalized pixels (the encoder's input).
+
+        Equivalent to ComfyUI's ``_normalize_pixels`` on its [-1, 1] input:
+        ``(x + 1) / 2`` first maps the range down to [0, 1] there, so the same
+        mean/std statistics apply either way.
+        """
+        mean = self.pixel_mean.to(device=pixels.device, dtype=torch.float32)
+        std = self.pixel_std.to(device=pixels.device, dtype=torch.float32)
+        return (pixels.to(torch.float32) - mean) / std
+
+    @torch.inference_mode()
+    def encode(self, pixels: torch.Tensor) -> torch.Tensor:
+        """Encode one keyframe into a normalized H3 video latent.
+
+        ``pixels`` is a single ``[H, W, 3]`` or ``[1, H, W, 3]`` frame in
+        ``[0, 1]`` (or ``[1, 3, H, W]`` / ``[1, 3, 1, H, W]``); the result is
+        ``[1, 24, 1, H/16, W/16]``, the same latent normalization the decoder
+        inverts. Mirrors ``MiniMaxH3VideoVAE.encode``'s single-frame path: the
+        causal CNN encoder, ``quant_conv``'s mean half, then mean/std.
+        """
+        if self.encoder is None or self.quant_conv is None:
+            raise RuntimeError("This video VAE checkpoint carries no encoder weights")
+        if pixels.ndim == 3 and pixels.shape[-1] == 3:
+            pixels = pixels.permute(2, 0, 1).unsqueeze(0).unsqueeze(2)
+        elif pixels.ndim == 4 and pixels.shape[-1] == 3:
+            pixels = pixels[0].permute(2, 0, 1).unsqueeze(0).unsqueeze(2)
+        elif pixels.ndim == 4 and pixels.shape[1] == 3:
+            pixels = pixels.unsqueeze(2)
+        elif pixels.ndim == 5 and pixels.shape[1] == 3:
+            pass
+        else:
+            raise ValueError("Keyframe pixels must be [H,W,3], [1,H,W,3], [1,3,H,W] or [1,3,1,H,W]")
+        if pixels.shape[0] != 1 or pixels.shape[2] != 1:
+            raise ValueError("MiniMax-H3 keyframes encode one frame at a time")
+        height, width = pixels.shape[-2:]
+        if height % self.vae_ratio or width % self.vae_ratio:
+            raise ValueError(
+                f"Keyframe size {height}x{width} is not divisible by the VAE ratio {self.vae_ratio}"
+            )
+        normalized = self._normalize_pixels(pixels).to(self.device)
+        moments = self.quant_conv(self.encoder(normalized)).float()
+        mean = torch.chunk(moments, 2, dim=1)[0]
+        mean = mean[:, :, -1:, :, :]
+        latents_mean = self.latents_mean.view(1, -1, 1, 1, 1).to(mean)
+        latents_std = self.latents_std.view(1, -1, 1, 1, 1).to(mean)
+        return (mean - latents_mean) / latents_std
 
     @torch.inference_mode()
     def decode(self, z: torch.Tensor) -> torch.Tensor:

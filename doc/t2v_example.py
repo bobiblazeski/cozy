@@ -2,7 +2,7 @@
 
 Run from the repository root:
 
-    .venv/bin/python example.py
+    .venv/bin/python doc/fl2va_example.py
 
 Set COMFY_MODEL_ROOT to override the checkpoint root. The script prints each
 stage as it completes and writes intermediate artifacts under ``output/``.

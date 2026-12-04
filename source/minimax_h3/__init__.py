@@ -47,6 +47,8 @@ from .scheduler import (
 )
 from .transformer import (
     H3Transformer,
+    Keyframe,
+    KeyframeConditioning,
     PackedLayout,
     PackedLayoutBuilder,
     build_rope_table,
@@ -55,8 +57,10 @@ from .transformer import (
     time_shift_sigma,
     unpack_audio,
     unpatchify_video,
+    VISUAL_COND_TIMESTEP,
 )
 from .text_encoder import H3TextEncoder
+from .vision_encoder import H3VisionEncoder
 from .video_vae import H3VideoVAE, video_temporal_config
 from .audio_vae import H3AudioVAE
 from .decode import VideoOutput, create_video, decode_video_tiled, save_video
@@ -68,7 +72,15 @@ from .loaders import (
     load_video_vae,
     quantization_metadata,
 )
-from .pipeline import Conditioning, H3Pipeline, MiniMaxH3ComfyPipeline
+from .workflows import H3WorkflowSpec, WORKFLOWS, get_workflow
+from .pipeline import (
+    Conditioning,
+    H3FL2VAPipeline,
+    H3Pipeline,
+    MiniMaxH3ComfyPipeline,
+    ResolvedKeyframe,
+    prepare_keyframe_image,
+)
 
 __all__ = [
     "DEFAULT_MODEL_ROOT",
