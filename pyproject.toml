@@ -1,0 +1,17 @@
+[project]
+name = "cozy"
+version = "0.1.0"
+description = "Imperative comfy-quantized MiniMax-H3 engine in diffusers interfaces"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "comfy-kitchen==0.2.42",
+    "numpy>=1.24",
+    "safetensors>=0.4.3",
+    "torch>=2.1",
+    "transformers>=4.50.3",
+    "diffusers==0.43.0",
+]
+
+[tool.uv]
+# The venv is the test environment for the comfy-quantized engine; keep it
+# inside the repo so everything runs from the cozy root.
