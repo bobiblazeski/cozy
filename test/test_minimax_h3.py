@@ -827,6 +827,7 @@ class Fl2vaPipelineTests(unittest.TestCase):
                 self.blocks = nn.ModuleList([nn.Identity() for _ in range(2)])
                 self.global_device = torch.device("cpu")
                 self.keyframes_seen = None
+                self.refs_seen = None
 
             def load(self, device):
                 self.global_device = torch.device(device)
@@ -838,8 +839,9 @@ class Fl2vaPipelineTests(unittest.TestCase):
             def prepare_conditioning(self, conditioning):
                 return conditioning
 
-            def denoise(self, video, audio, sigma, conditioning, residency, *, prefetch=True, keyframes=None):
+            def denoise(self, video, audio, sigma, conditioning, residency, *, prefetch=True, keyframes=None, refs=None):
                 self.keyframes_seen = keyframes
+                self.refs_seen = refs
                 return torch.zeros_like(video), torch.zeros_like(audio)
 
             @property
@@ -968,6 +970,680 @@ class Fl2vaPipelineTests(unittest.TestCase):
             self.assertEqual(tuple(cropped.shape), (256, 256, 3))
             self.assertGreaterEqual(float(cropped.min()), 96.0 / 255.0 - 1e-3)
             self.assertLessEqual(float(cropped.max()), 160.0 / 255.0 + 1e-3)
+
+
+class ReferenceLayoutTests(unittest.TestCase):
+    """The ref2va packed layout: ref rows, cursor arithmetic and pinned masks."""
+
+    def _builder(self):
+        from minimax_h3.transformer import PackedLayoutBuilder
+        return PackedLayoutBuilder(H3Config())
+
+    def test_reference_image_rows(self):
+        from minimax_h3.transformer import ReferenceBlock
+        blocks = [ReferenceBlock(kind="image", latent=torch.zeros(1, 24, 1, 16, 16))]
+        layout = self._builder().build(
+            text_len=125, latent_t=13, latent_h=16, latent_w=16, audio_t=93, refs=blocks
+        )
+        # 256x256 image ref -> 16x16 latent -> 64 ref_img rows at the cursor.
+        self.assertEqual(
+            [(s.kind, s.stop - s.start) for s in layout.segments],
+            [("text", 125), ("ref_img", 64), ("audio", 186), ("video", 832)],
+        )
+        ref = layout.segments[1]
+        torch.testing.assert_close(
+            layout.position_ids[ref.start:ref.stop, 0],
+            torch.full((64,), 125.0, dtype=torch.float64),
+        )
+        # The image's own spatial grid, not the target's.
+        frame, _ = __import__("minimax_h3.transformer", fromlist=["_frame_grid"])._frame_grid(16, 16)
+        torch.testing.assert_close(layout.position_ids[ref.start:ref.stop, 1:], frame)
+
+    def test_video_block_packs_its_audio_before_its_frames(self):
+        from minimax_h3.transformer import ReferenceBlock
+        blocks = [
+            ReferenceBlock(kind="image", latent=torch.zeros(1, 24, 1, 16, 16)),
+            ReferenceBlock(
+                kind="video_audio",
+                latent=torch.zeros(1, 24, 7, 16, 16),
+                audio_latent=torch.zeros(1, 32, 2, 7),
+            ),
+        ]
+        layout = self._builder().build(
+            text_len=125, latent_t=13, latent_h=16, latent_w=16, audio_t=93, refs=blocks
+        )
+        self.assertEqual(
+            [(s.kind, s.stop - s.start) for s in layout.segments],
+            [("text", 125), ("ref_img", 64), ("ref_audio", 14), ("ref_img", 448),
+             ("audio", 186), ("video", 832)],
+        )
+        # The block's audio rows pack immediately before its video rows, both
+        # sharing the cursor origin (text_len + the image block's 1.0 span).
+        audio, video = layout.segments[2], layout.segments[3]
+        torch.testing.assert_close(
+            layout.position_ids[audio.start:audio.stop, 0],
+            torch.arange(126, 133, dtype=torch.float64).repeat(2),
+        )
+        # Each video latent frame's t advances by its FRAME_PER_TOKEN span.
+        from minimax_h3.transformer import _video_t_spans
+        video_t = layout.position_ids[video.start:video.stop, 0].unique()
+        expected = [126.0 + sum(_video_t_spans(k)) for k in range(7)]
+        torch.testing.assert_close(video_t, torch.tensor(expected, dtype=torch.float64))
+        # The block advances the timeline by max(ref_audio_t, video spans):
+        # 7 latent frames span 110/3, which beats the 7 audio frames.
+        cursor = 125.0 + 1.0 + max(7.0, float(sum(_video_t_spans(7))))
+        audio_segment, video_segment = layout.segment("audio"), layout.segment("video")
+        self.assertAlmostEqual(float(layout.position_ids[audio_segment.start, 0]), cursor, places=6)
+        self.assertAlmostEqual(float(layout.position_ids[video_segment.start, 0]), cursor, places=6)
+
+    def test_standalone_audio_uses_the_target_w_grid(self):
+        from minimax_h3.transformer import ReferenceBlock
+        layout = self._builder().build(
+            text_len=10, latent_t=2, latent_h=16, latent_w=16, audio_t=4,
+            refs=[ReferenceBlock(kind="audio", audio_latent=torch.zeros(1, 32, 2, 3))],
+        )
+        self.assertEqual(
+            [(s.kind, s.stop - s.start) for s in layout.segments],
+            [("text", 10), ("ref_audio", 6), ("audio", 8), ("video", 128)],
+        )
+        # A standalone block's w-grid extremes are the target's (ComfyUI's
+        # target_audio_w), while its t advances by ref_audio_t.
+        ref_audio = layout.segments[1]
+        audio = layout.segments[2]
+        torch.testing.assert_close(
+            layout.position_ids[ref_audio.start:ref_audio.stop, 0],
+            torch.arange(10, 13, dtype=torch.float64).repeat(2),
+        )
+        self.assertEqual(
+            float(layout.position_ids[ref_audio.start, 2]),
+            float(layout.position_ids[audio.start, 2]),
+        )
+        self.assertEqual(
+            float(layout.position_ids[ref_audio.start + 3, 2]),
+            float(layout.position_ids[audio.start + 4, 2]),
+        )
+        self.assertAlmostEqual(float(layout.position_ids[audio.start, 0]), 13.0, places=6)
+
+    def test_reference_rows_are_pinned_forever(self):
+        from minimax_h3.transformer import ReferenceBlock
+        blocks = [ReferenceBlock(kind="image", latent=torch.zeros(1, 24, 1, 16, 16))]
+        layout = self._builder().build(
+            text_len=10, latent_t=2, latent_h=16, latent_w=16, audio_t=4, refs=blocks
+        )
+        self.assertIsNotNone(layout.img_update)
+        self.assertEqual(int(layout.img_update.sum()), 128)  # target video rows update
+        self.assertEqual(int((~layout.img_update).sum()), 64)  # reference rows never do
+        self.assertTrue(bool(layout.img_update[:64].eq(False).all()))
+        self.assertTrue(bool(layout.img_update[64:].all()))
+        self.assertTrue(bool(layout.audio_update.all()))
+
+    def test_keyframes_and_refs_together(self):
+        from minimax_h3.transformer import Keyframe, ReferenceBlock
+        # AddGuide's shape: keyframe cond rows pack first (anchored past the
+        # reference spans), then the reference blocks themselves.
+        layout = self._builder().build(
+            text_len=50, latent_t=2, latent_h=16, latent_w=16, audio_t=4,
+            keyframes=[Keyframe(torch.zeros(1, 24, 1, 16, 16), 0)],
+            refs=[ReferenceBlock(kind="image", latent=torch.zeros(1, 24, 1, 16, 16))],
+        )
+        self.assertEqual(
+            [(s.kind, s.stop - s.start) for s in layout.segments],
+            [("text", 50), ("cond", 64), ("ref_img", 64), ("audio", 8), ("video", 128)],
+        )
+        cond = layout.segments[1]
+        self.assertAlmostEqual(float(layout.position_ids[cond.start, 0]), 51.0, places=6)
+
+    def test_reference_payload_roundtrip(self):
+        from minimax_h3.transformer import ReferenceBlock, ReferenceConditioning
+        blocks = [
+            ReferenceBlock(kind="image", latent=torch.zeros(1, 24, 1, 8, 8)),
+            ReferenceBlock(
+                kind="video_audio",
+                latent=torch.zeros(1, 24, 3, 8, 8),
+                audio_latent=torch.zeros(1, 32, 2, 5),
+            ),
+            ReferenceBlock(kind="audio", audio_latent=torch.zeros(1, 32, 2, 4)),
+        ]
+        original = ReferenceConditioning(
+            blocks, token_tags=torch.ones(9, dtype=torch.long), seed=4321
+        )
+        restored = ReferenceConditioning.from_payload(original.to_payload(), torch.ones(9, dtype=torch.long))
+        self.assertEqual([b.kind for b in restored.blocks], ["image", "video_audio", "audio"])
+        self.assertEqual(len(restored.video_latents), 2)
+        self.assertEqual(len(restored.audio_latents), 2)
+        self.assertEqual(restored.seed, 4321)
+        self.assertEqual(restored.visual_cond_noise_aug, 0.999)
+        self.assertEqual(restored.audio_cond_noise_aug, 1.0)
+        torch.testing.assert_close(restored.blocks[0].latent, blocks[0].latent)
+
+
+class ReferenceConditioningTests(unittest.TestCase):
+    """The denoise payload: reference rows are pinned and seed-reproducible."""
+
+    def test_condition_rows_are_noise_augmented_and_reproducible(self):
+        from minimax_h3.transformer import _condition_audio_rows, _condition_video_rows
+        latent = torch.randn(1, 24, 1, 16, 16)
+        first = _condition_video_rows([latent], 0.999, 99, torch.device("cpu"))
+        same = _condition_video_rows([latent], 0.999, 99, torch.device("cpu"))
+        other = _condition_video_rows([latent], 0.999, 100, torch.device("cpu"))
+        self.assertEqual(tuple(first.shape), (64, 96))
+        torch.testing.assert_close(first, same)
+        self.assertFalse(torch.allclose(first, other))
+        # Audio conditions pin at 1.0: the rows are the pure normalized latent.
+        audio = torch.randn(1, 32, 2, 4)
+        rows = _condition_audio_rows([audio], 1.0, 7, torch.device("cpu"))
+        torch.testing.assert_close(rows, __import__("minimax_h3").pack_audio(audio))
+
+    def test_embedded_rows_fill_the_reference_rows(self):
+        from minimax_h3.transformer import (
+            H3Transformer,
+            PackedLayoutBuilder,
+            ReferenceBlock,
+            ReferenceConditioning,
+        )
+        model = H3Transformer.__new__(H3Transformer)
+        model.config = H3Config()
+        torch.manual_seed(13)
+        model.video_patch_proj = lambda rows: rows @ torch.randn(96, model.config.hidden_size)
+        model.audio_patch_proj = lambda rows: rows @ torch.randn(32, model.config.hidden_size)
+        layout = PackedLayoutBuilder(model.config).build(
+            text_len=42, latent_t=2, latent_h=16, latent_w=16, audio_t=4,
+            refs=[ReferenceBlock(kind="image", latent=torch.zeros(1, 24, 1, 16, 16))],
+        )
+        context = torch.zeros(1, 42, model.config.hidden_size)
+        video = torch.randn(1, 24, 2, 16, 16)
+        audio = torch.randn(1, 32, 2, 4)
+        refs = ReferenceConditioning(
+            [ReferenceBlock(kind="image", latent=torch.randn(1, 24, 1, 16, 16))]
+        )
+        hidden = model._embed(video, audio, context, layout, None, refs)
+        self.assertEqual(hidden.shape, (layout.sequence_length, model.config.hidden_size))
+        ref = layout.segment("ref_img")
+        video_segment = layout.segment("video")
+        self.assertFalse(torch.allclose(
+            hidden[ref.start:ref.stop], hidden[video_segment.start : video_segment.start + 64]
+        ))
+        self.assertTrue(torch.isfinite(hidden).all())
+
+
+class RefPresentationTests(unittest.TestCase):
+    """The ref2va presentation: token ids, tags, spans and ordering."""
+
+    @classmethod
+    def setUpClass(cls):
+        from transformers import Qwen2Tokenizer
+        from minimax_h3.text_encoder import TOKENIZER_PATH
+        cls.tokenizer = Qwen2Tokenizer.from_pretrained(str(TOKENIZER_PATH), local_files_only=True)
+
+    def _encoder(self, grids, tokens):
+        from minimax_h3.text_encoder import H3TextEncoder
+
+        class Vision:
+            def encode(self, images):
+                merged = [torch.full((tokens, 5120), float(index + 1)) for index in range(len(images))]
+                deepstack = [[torch.full((tokens, 5120), 1.0)] for _ in range(3)]
+                return merged, deepstack, list(grids)
+
+        encoder = H3TextEncoder.__new__(H3TextEncoder)
+        encoder.tokenizer = self.tokenizer
+        encoder._vision = Vision()
+        encoder.device = torch.device("cpu")
+        return encoder
+
+    def test_ref_presentation_structure(self):
+        image_grid = torch.tensor([[1, 4, 4]])  # 4 image tokens
+        encoder = self._encoder([image_grid], tokens=4)
+        ref_items = [
+            {"type": "image", "data": torch.zeros(64, 64, 3)},
+            {"type": "audio"},
+        ]
+        presentation = encoder.build_ref_presentation("a fox", ref_items)
+        ids = presentation["input_ids"].tolist()
+        tags = presentation["token_tags"].tolist()
+        label = self.tokenizer("<Picture 1>: ", add_special_tokens=False)["input_ids"]
+        audio_label = self.tokenizer("<Audio 1>: ", add_special_tokens=False)["input_ids"]
+        prompt_ids = self.tokenizer("a fox", add_special_tokens=False)["input_ids"]
+        self.assertEqual(ids[: len(label)], label)
+        self.assertEqual(ids[len(label)], 151652)  # <|vision_start|>
+        self.assertEqual(ids[len(label) + 1 : len(label) + 5], [151655] * 4)
+        self.assertEqual(ids[len(label) + 5], 151653)  # <|vision_end|>
+        self.assertEqual(ids[len(label) + 6 : len(label) + 6 + len(audio_label)], audio_label)
+        self.assertEqual(ids[-len(prompt_ids) :], prompt_ids)
+        self.assertEqual(tags[: len(label)], [1] * len(label))
+        self.assertEqual(tags[len(label) : len(label) + 6], [0] * 6)
+        self.assertEqual(int(sum(1 - t for t in tags)), 6)  # only the vision rows are tag 0
+        span = presentation["spans"][0]
+        self.assertEqual(span, (len(label) + 1, 4))
+        self.assertEqual(len(presentation["grids"]), 1)
+        self.assertEqual(presentation["workflow"], "ref2va")
+
+    def test_video_block_timestamps_and_repeat_padding(self):
+        grids = [torch.tensor([[1, 4, 4]])] * 2  # one grid per 2-frame block
+        encoder = self._encoder(grids, tokens=4)
+        frames = torch.rand(3, 64, 64, 3)  # odd: repeat-pad to 4 -> 2 blocks
+        ref_items = [{"type": "video", "data": frames, "timestamps": [0.0, 0.5, 1.0]}]
+        presentation = encoder.build_ref_presentation("hi", ref_items)
+        decoded = self.tokenizer.decode(presentation["input_ids"].tolist())
+        self.assertIn("<Video 1>: ", decoded)
+        # Block midpoints: (0.0 + 0.5) / 2 = 0.25 -> "<0.2 seconds>" and (1.0 + 1.0) / 2.
+        self.assertIn("<0.2 seconds>", decoded)
+        self.assertIn("<1.0 seconds>", decoded)
+        self.assertEqual(len(presentation["spans"]), 2)
+        self.assertEqual(len(presentation["grids"]), 2)
+        # Every vision block's pads carry the video tag; the labels do not.
+        tags = presentation["token_tags"].tolist()
+        self.assertEqual(int(sum(1 - t for t in tags)), 2 * (4 + 2))
+
+    def test_mixed_reference_order(self):
+        grids = [torch.tensor([[1, 4, 4]])] * 4
+        encoder = self._encoder(grids, tokens=4)
+        ref_items = [
+            {"type": "image", "data": torch.zeros(64, 64, 3)},
+            {"type": "audio"},  # the soundtrack's label, before its <Video k>
+            {"type": "video", "data": torch.rand(2, 64, 64, 3), "timestamps": [0.0, 0.5]},
+            {"type": "audio"},  # a standalone reference audio
+        ]
+        presentation = encoder.build_ref_presentation("hi", ref_items)
+        decoded = self.tokenizer.decode(presentation["input_ids"].tolist())
+        positions = [
+            decoded.index("<Picture 1>: "),
+            decoded.index("<Audio 1>: "),
+            decoded.index("<Video 1>: "),
+            decoded.index("<Audio 2>: "),
+        ]
+        self.assertEqual(positions, sorted(positions))
+        self.assertEqual(len(presentation["spans"]), 2)  # image + one video block
+
+
+class VideoClipEncodeTests(unittest.TestCase):
+    """The video VAE's clip encode path: chunking and the token drop."""
+
+    def test_clip_is_chunked_and_token_dropped(self):
+        from minimax_h3.video_vae import H3VideoVAE
+        vae = H3VideoVAE.__new__(H3VideoVAE)
+        vae.vae_ratio = 16
+        vae.clip_length = 17
+        vae.token_drop = 3
+        for name, value in video_temporal_config(17, 3, 4).items():
+            setattr(vae, name, value)
+        vae.device = torch.device("cpu")
+        vae.latents_mean = torch.zeros(24)
+        vae.latents_std = torch.ones(24)
+        seen = []
+        def fake_encode(pixels):
+            seen.append(pixels.shape[2])
+            return torch.zeros(1, 48, 5, 4, 4)  # one chunk -> 5 latent frames
+        vae.encoder = lambda pixels: torch.zeros(1, 48, 1, 4, 4)
+        vae.quant_conv = lambda moments: moments
+        vae._adaptive_encode = fake_encode
+        vae._normalize_pixels = lambda pixels: pixels
+        latent = vae.encode(torch.rand(22, 64, 64, 3))
+        # 22 frames -> chunks of 17 (the second padded back to 17), latents
+        # concatenated (5 + 5) and the trailing token_drop=3 dropped.
+        self.assertEqual(seen, [17, 17])
+        self.assertEqual(tuple(latent.shape), (1, 24, 7, 4, 4))
+        # A single frame still takes the still path (one latent frame).
+        still = vae.encode(torch.rand(64, 64, 3))
+        self.assertEqual(tuple(still.shape), (1, 24, 1, 4, 4))
+
+
+class AudioEncodeTests(unittest.TestCase):
+    """The audio VAE encoder: shapes, padding math and the resampler."""
+
+    # The encoder's strides must multiply to hop_length (800 in the shipped
+    # configuration), exactly like the decoder's rates do.
+    RATES = (5, 5, 2, 2, 2, 2, 2)
+
+    def _tiny_vae(self):
+        vae = H3AudioVAE(
+            latent_dim=16,
+            decoder_dim=32,
+            decoder_rates=self.RATES,
+            encoder_dim=4,
+            encoder_rates=self.RATES,
+            vae_latent_channels=32,
+            sample_rate=32000,
+            device="cpu",
+        )
+        with torch.no_grad():
+            for parameter in vae.parameters():
+                parameter.normal_(0.0, 0.02)
+            vae.latents_mean.zero_()
+            vae.latents_std.fill_(1.0)
+        return vae
+
+    def test_encode_shapes_and_padding(self):
+        vae = self._tiny_vae()
+        self.assertEqual(vae.hop_length, 800)
+        self.assertEqual(vae.latents_per_second, 40)
+        wave = torch.randn(1, 2, 1601)
+        latent = vae.encode(wave)
+        # T = ceil(L / hop_length): 1601 -> 3 latent frames.
+        self.assertEqual(tuple(latent.shape), (1, 32, 2, 3))
+        self.assertTrue(torch.isfinite(latent).all())
+        # A multiple of the hop length pads to nothing extra: 1.0 s -> 40.
+        self.assertEqual(tuple(vae.encode(torch.randn(1, 2, 32000)).shape), (1, 32, 2, 40))
+        with self.assertRaises(ValueError):
+            vae.encode(torch.randn(2, 800))
+
+    def test_encode_normalizes_like_the_decoder_inverts(self):
+        vae = H3AudioVAE.__new__(H3AudioVAE)
+        vae.device = torch.device("cpu")
+        vae.hop_length = 800
+        vae.latents_mean = torch.full((32,), 0.5)
+        vae.latents_std = torch.full((32,), 2.0)
+        vae.encoder = lambda x: torch.full((1, 32, 2), 0.25)
+        vae.pre_block = lambda x: x
+        vae.mean_proj = lambda x: x
+        wave = torch.full((1, 1, 1600), 0.25)
+        latent = vae.encode(wave)
+        torch.testing.assert_close(latent, torch.full((1, 32, 1, 2), (0.25 - 0.5) / 2.0))
+
+    def test_resample_waveform_lengths(self):
+        from minimax_h3.audio_vae import resample_waveform
+        wave = torch.randn(1, 2, 32000)
+        same = resample_waveform(wave, 32000, 32000)
+        self.assertIs(same, wave)
+        resampled = resample_waveform(wave, 44100, 32000)
+        # TorchAudio's float32 target-length arithmetic: ceil(320 * 32000 / 441).
+        self.assertEqual(tuple(resampled.shape), (1, 2, 23220))
+        with self.assertRaises(ValueError):
+            resample_waveform(wave, 0, 32000)
+        with self.assertRaises(TypeError):
+            resample_waveform(torch.zeros(1, 2, 16, dtype=torch.long), 44100, 32000)
+
+
+class Ref2vaPipelineTests(unittest.TestCase):
+    """The pipeline stages: references, conditioning, payload and workflow gating."""
+
+    def _components(self):
+        class Encoder(nn.Module):
+            """A Qwen stand-in that grows the presentation for every reference."""
+
+            def __init__(self):
+                super().__init__()
+                self.loaded = False
+                self.seen_ref_items = None
+
+            def load(self, device):
+                self.loaded = True
+
+            def unload(self):
+                self.loaded = False
+
+            def encode(self, prompt, images=None, ref_items=None):
+                self.seen_ref_items = ref_items
+                per_item = {"image": 9, "audio": 3, "video": 12}
+                vision_rows = {"image": 6, "video": 7}
+                tokens = 6
+                tags = [1] * 6
+                for item in ref_items or ():
+                    size = per_item[item["type"]]
+                    tokens += size
+                    tags += [0] * vision_rows.get(item["type"], 0) + [1] * (size - vision_rows.get(item["type"], 0))
+                return {
+                    "embeddings": torch.arange(tokens * 8, dtype=torch.float32).reshape(1, tokens, 8),
+                    "token_tags": torch.tensor(tags, dtype=torch.long),
+                    "workflow": "ref2va" if ref_items else "t2va",
+                }
+
+        class VideoVAE(nn.Module):
+            handles_tiling = True
+
+            def __init__(self):
+                super().__init__()
+                self.loaded = False
+
+            def load(self, device):
+                self.loaded = True
+
+            def unload(self):
+                self.loaded = False
+
+            def encode(self, pixels):
+                if pixels.ndim == 3 and pixels.shape[-1] == 3:
+                    height, width = pixels.shape[0], pixels.shape[1]
+                    return torch.zeros(1, 24, 1, height // 16, width // 16)
+                frames, height, width = pixels.shape[0], pixels.shape[1], pixels.shape[2]
+                latent_t = 2 if frames <= 5 else ((frames - 5) // 17) * 5 + 2
+                return torch.zeros(1, 24, latent_t, height // 16, width // 16)
+
+            def forward(self, z):
+                return torch.zeros(1, 3, 4, z.shape[-2] * 16, z.shape[-1] * 16)
+
+        class AudioVAE(nn.Module):
+            sample_rate = 32000
+
+            def __init__(self):
+                super().__init__()
+                self.loaded = False
+
+            def load(self, device):
+                self.loaded = True
+
+            def unload(self):
+                self.loaded = False
+
+            def encode(self, waveform):
+                import math
+
+                return torch.zeros(1, 32, 2, math.ceil(waveform.shape[-1] / 800))
+
+            def forward(self, z):
+                return torch.zeros(1, 2, 800)
+
+        class Transformer(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.blocks = nn.ModuleList([nn.Identity() for _ in range(2)])
+                self.global_device = torch.device("cpu")
+                self.keyframes_seen = None
+                self.refs_seen = None
+
+            def load(self, device):
+                self.global_device = torch.device(device)
+                return self
+
+            def unload(self):
+                pass
+
+            def prepare_conditioning(self, conditioning):
+                return conditioning
+
+            def denoise(self, video, audio, sigma, conditioning, residency, *, prefetch=True, keyframes=None, refs=None):
+                self.keyframes_seen = keyframes
+                self.refs_seen = refs
+                return torch.zeros_like(video), torch.zeros_like(audio)
+
+            @property
+            def audio_scale(self):
+                return 4.0
+
+            def checkpoint_report(self):
+                return {}
+
+        return {
+            "text_encoder": Encoder(),
+            "video_vae": VideoVAE(),
+            "audio_vae": AudioVAE(),
+            "transformer": Transformer(),
+            "video_scheduler": BetaScheduler.from_recipe(steps=2),
+            "audio_scheduler": BetaScheduler.from_recipe(steps=2, video_shift=3.0),
+        }
+
+    def _pipeline(self, tmpdir, workflow="ref2va", **config):
+        components = self._components()
+        config.setdefault("length", 5)
+        pipeline = H3Pipeline(
+            components=components,
+            config=H3RunConfig(steps=2, **config),
+            device="cpu",
+            output_dir=tmpdir,
+            workflow=workflow,
+        )
+        return pipeline, components
+
+    def test_ref2va_runs_with_an_image_reference(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pipeline, components = self._pipeline(tmpdir)
+            self.assertEqual(pipeline.workflow.name, "ref2va")
+            self.assertEqual(pipeline.status()["workflow"], "ref2va")
+            references = pipeline.encode_references(ref_images=[torch.rand(512, 512, 3)])
+            self.assertEqual([r.kind for r in references], ["image"])
+            # "match" scales the image down to the canvas's pixel area, 32-rounded.
+            self.assertEqual(references[0].geometry["size"], (256, 256))
+            self.assertEqual(tuple(references[0].block.latent.shape), (1, 24, 1, 16, 16))
+            result = pipeline.run(
+                ref_images=[torch.rand(512, 512, 3)],
+                output_path=Path(tmpdir) / "ref2va.mp4",
+                conditioning_file=Path(tmpdir) / "cond.npz",
+            )
+            self.assertTrue(result["output_path"].is_file())
+            transformer = pipeline.component("transformer")
+            seen = transformer.refs_seen
+            self.assertIsNotNone(seen)
+            self.assertEqual([b.kind for b in seen.blocks], ["image"])
+            self.assertEqual(seen.visual_cond_noise_aug, 0.999)
+            self.assertEqual(seen.audio_cond_noise_aug, 1.0)
+            # The presentation grew the image's vision block and its tags.
+            encoder = pipeline.component("text_encoder")
+            self.assertEqual([item["type"] for item in encoder.seen_ref_items], ["image"])
+            self.assertEqual(int(encoder.seen_ref_items[0]["data"].shape[0]), 256)
+
+    def test_ref2va_runs_with_a_video_clip_and_soundtrack(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # A target longer than the clip (124 frames) keeps the clip whole.
+            pipeline, _ = self._pipeline(tmpdir, length=124)
+            clip = torch.rand(22, 64, 64, 3)
+            soundtrack = {"waveform": torch.randn(1, 2, 32000), "sample_rate": 32000}
+            references = pipeline.encode_references(
+                ref_videos=[clip], ref_video_audios=[soundtrack]
+            )
+            # The soundtrack's <Audio j> label precedes its <Video k>.
+            self.assertEqual([r.kind for r in references], ["audio", "video"])
+            video_geometry = references[1].geometry
+            self.assertEqual(video_geometry["canvas"], (64, 64))  # a small clip keeps its size
+            self.assertEqual(video_geometry["frames"], 22)
+            self.assertEqual(video_geometry["qwen_frames"], 2)  # 22 frames at 2 fps
+            block = references[1].block
+            self.assertEqual(block.kind, "video_audio")
+            self.assertEqual(block.latent_t, 7)  # (22-5)//17*5+2
+            self.assertEqual(block.ref_audio_t, 40)  # 32000 samples at 40 latents/s
+            self.assertEqual(tuple(block.audio_latent.shape), (1, 32, 2, 40))
+            result = pipeline.run(
+                ref_videos=[clip], ref_video_audios=[soundtrack],
+                output_path=Path(tmpdir) / "ref2va.mp4",
+            )
+            self.assertTrue(result["output_path"].is_file())
+            seen = pipeline.component("transformer").refs_seen
+            self.assertEqual([b.kind for b in seen.blocks], ["video_audio"])
+            # The soundtrack audio rides in the video block, not its own.
+            self.assertEqual(len(seen.audio_latents), 1)
+
+    def test_ref2va_runs_with_standalone_audio_and_resamples(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pipeline, _ = self._pipeline(tmpdir)
+            # 44.1 kHz reference audio is resampled to the VAE's 32 kHz.
+            audio = {"waveform": torch.randn(1, 2, 44100), "sample_rate": 44100}
+            references = pipeline.encode_references(ref_audios=[audio])
+            self.assertEqual([r.kind for r in references], ["audio"])
+            self.assertEqual(references[0].geometry["ref_audio_t"], 40)
+            self.assertEqual(tuple(references[0].block.audio_latent.shape), (1, 32, 2, 40))
+            result = pipeline.run(ref_audios=[audio], output_path=Path(tmpdir) / "ref2va.mp4")
+            self.assertTrue(result["output_path"].is_file())
+
+    def test_text_only_references_condition_the_presentation_only(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pipeline, components = self._pipeline(tmpdir)
+            # Without encoder-capable VAEs the references have no DiT blocks.
+            components["video_vae"].encode = None
+            components["audio_vae"].encode = None
+            references = pipeline.encode_references(
+                ref_images=[torch.rand(64, 64, 3)],
+                ref_audios=[{"waveform": torch.randn(1, 2, 800), "sample_rate": 32000}],
+            )
+            self.assertTrue(all(reference.block is None for reference in references))
+            result = pipeline.run(
+                ref_images=[torch.rand(64, 64, 3)],
+                output_path=Path(tmpdir) / "ref2va.mp4",
+                conditioning_file=Path(tmpdir) / "cond.npz",
+            )
+            self.assertTrue(result["output_path"].is_file())
+            self.assertIsNone(pipeline.component("transformer").refs_seen)
+
+    def test_reference_image_sizing_match_and_max(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pipeline, _ = self._pipeline(tmpdir)
+            match = pipeline.encode_references(ref_images=[torch.rand(512, 512, 3)])
+            self.assertEqual(match[0].geometry["size"], (256, 256))  # down-only to the canvas area
+            big = pipeline.encode_references(
+                ref_images=[torch.rand(1024, 2048, 3)], ref_image_size="max"
+            )
+            # "max": a 2048-short-edge image already fits, so it keeps its own size.
+            self.assertEqual(big[0].geometry["size"], (2048, 1024))
+            # A small image is never upscaled.
+            small = pipeline.encode_references(ref_images=[torch.rand(32, 32, 3)])
+            self.assertEqual(small[0].geometry["size"], (32, 32))
+            with self.assertRaises(ValueError):
+                pipeline.encode_references(ref_images=[torch.rand(8, 8, 3)], ref_image_size="wide")
+
+    def test_reference_video_canvas_and_frame_cropping(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            long_run, _ = self._pipeline(tmpdir, length=124)
+            from minimax_h3.pipeline import adapt_canvas
+            # A source smaller than the adapted 768-short-edge canvas keeps
+            # its own (32-multiple) size.
+            small = long_run.encode_references(ref_videos=[torch.rand(22, 400, 1600, 3)])
+            self.assertEqual(small[0].geometry["canvas"], (1600, 384))
+            # A source larger than the area-capped canvas lands on the
+            # adapted one (768 short edge, 768*1344 cap).
+            wide = long_run.encode_references(ref_videos=[torch.rand(22, 4000, 8000, 3)])
+            self.assertEqual(wide[0].geometry["canvas"], adapt_canvas(8000, 4000))
+            # A longer clip is capped at the target frame count (124) and kept
+            # whole (124 is already 17k+5).
+            capped = long_run.encode_references(ref_videos=[torch.rand(200, 64, 64, 3)])
+            self.assertEqual(capped[0].geometry["frames"], 124)
+            # A 39-frame clip on a 5-frame target is cropped to 5 frames.
+            with tempfile.TemporaryDirectory() as other:
+                tiny, _ = self._pipeline(other)
+                cropped = tiny.encode_references(ref_videos=[torch.rand(39, 64, 64, 3)])
+                self.assertEqual(cropped[0].geometry["frames"], 5)
+            # Fewer than 5 frames is an error, like the node.
+            with self.assertRaises(ValueError):
+                long_run.encode_references(ref_videos=[torch.rand(3, 64, 64, 3)])
+
+    def test_ref2va_rejects_keyframes_and_other_workflows_reject_references(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pipeline, _ = self._pipeline(tmpdir)
+            with self.assertRaises(ValueError):
+                pipeline.run(ref_images=[torch.rand(8, 8, 3)], first_frame=torch.rand(8, 8, 3))
+            with self.assertRaises(ValueError):
+                pipeline.run(ref_images=[torch.rand(8, 8, 3)], last_frame=torch.rand(8, 8, 3))
+            t2va, _ = self._pipeline(tmpdir, workflow="t2va")
+            with self.assertRaises(ValueError):
+                t2va.run(ref_images=[torch.rand(8, 8, 3)])
+
+    def test_reference_conditioning_boundary_roundtrip(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pipeline, _ = self._pipeline(tmpdir)
+            references = pipeline.encode_references(ref_images=[torch.rand(64, 64, 3)])
+            conditioning_path = Path(tmpdir) / "refs-cond.npz"
+            conditioning = pipeline.encode_conditioning(
+                "a red fox", refs=references, save_to=conditioning_path
+            )
+            self.assertIn("refs", conditioning.payload)
+            self.assertEqual(len(conditioning.payload["refs"]["blocks"]), 1)
+            restored = Conditioning.load(conditioning_path)
+            rebuilt = pipeline._refs_from_conditioning(restored)
+            self.assertEqual([r.kind for r in rebuilt], ["image"])
+            self.assertEqual(tuple(rebuilt[0].block.latent.shape), (1, 24, 1, 4, 4))
+            # A frame-less request may resume straight from the saved boundary.
+            result = pipeline.run(
+                output_path=Path(tmpdir) / "resumed.mp4", conditioning_file=conditioning_path
+            )
+            self.assertTrue(result["output_path"].is_file())
+            seen = pipeline.component("transformer").refs_seen
+            self.assertEqual([b.kind for b in seen.blocks], ["image"])
 
 
 if __name__ == "__main__":

@@ -497,20 +497,24 @@ class Downsample3D(nn.Module):
         weight = self.conv.weight.to(device=inputs.device, dtype=inputs.dtype)
         bias = (
             self.conv.bias.to(device=inputs.device, dtype=inputs.dtype)
-            if self.conv.bias is not None
-            else None
+            if self.conv.bias is not None else None
         )
-        if inputs.shape[2] == 1 and weight.shape[2] > 1:
-            # Same single-frame truncation as CausalConv3d: the stride-2
-            # temporal taps must not exceed the one frame.
+        # Same single-frame truncation as CausalConv3d: the stride-2 temporal
+        # taps must not exceed the one frame, and a truncated tap needs no
+        # causal front pad.
+        single_frame = inputs.shape[2] == 1 and weight.shape[2] > 1
+        if single_frame:
             weight = weight[:, :, -1:, :, :]
         if self.space_stride == 2:
             # ComfyUI's Downsample3D pads (left, right, top, bottom) = (0, 1, 0, 1)
             # — one pixel right/bottom only, because the stride already halves.
             pad_w, pad_h = (weight.shape[4] - 1) // 2, (weight.shape[3] - 1) // 2
             inputs = F.pad(inputs, (0, pad_w, 0, pad_h, 0, 0), mode="reflect")
-            return F.conv3d(inputs, weight, bias, stride=self.conv.stride)
-        if weight.shape[2] > 1 and inputs.shape[2] > 1:
+        if not single_frame and weight.shape[2] > 1:
+            # CausalConv3d's front-only temporal padding, which the spatial
+            # branch above used to skip: without it a temporal stride of 1
+            # would still shrink the time axis by the kernel width (17 frames
+            # collapsed to 1 latent instead of the VAE's 5).
             inputs = F.pad(inputs, (0, 0, 0, 0, weight.shape[2] - 1, 0), mode="constant")
         return F.conv3d(inputs, weight, bias, stride=self.conv.stride)
 
@@ -950,6 +954,52 @@ class H3VideoVAE(nn.Module):
 
     # -- encoding -----------------------------------------------------------
 
+    def _encode_moments(self, pixels: torch.Tensor) -> torch.Tensor:
+        """The encoder + ``quant_conv`` moments for one tile or clip."""
+        return self.quant_conv(self.encoder(pixels))
+
+    def _adaptive_encode(self, pixels: torch.Tensor) -> torch.Tensor:
+        if self.tiling:
+            return self.tiled_encode(pixels)
+        return self._encode_moments(pixels)
+
+    def tiled_encode(self, pixels: torch.Tensor) -> torch.Tensor:
+        """Spatially tiled encode, mirroring ComfyUI's ``tiled_encode``.
+
+        The encoder cannot run a large canvas, so it runs tile by tile and
+        blends the overlapping tile borders (the tiles are the decoder's, so
+        the encode and decode grids agree).
+        """
+        height, width = pixels.shape[-2], pixels.shape[-1]
+        y_idx, y_len, y_overlap = self.split_tiles(height)
+        x_idx, x_len, x_overlap = self.split_tiles(width)
+
+        rows = []
+        for i_pos, i_len in zip(y_idx, y_len):
+            row = []
+            for j_pos, j_len in zip(x_idx, x_len):
+                tile = pixels[..., i_pos : i_pos + i_len, j_pos : j_pos + j_len]
+                row.append(self._encode_moments(tile))
+            rows.append(row)
+
+        latent_y_overlap = [o // self.vae_ratio for o in y_overlap]
+        latent_x_overlap = [o // self.vae_ratio for o in x_overlap]
+        result_rows = []
+        for i, row in enumerate(rows):
+            result_row = []
+            for j, tile in enumerate(row):
+                if i > 0:
+                    tile = self.blend(rows[i - 1][j], tile, latent_y_overlap[i - 1], dim=-2)
+                if j > 0:
+                    tile = self.blend(row[j - 1], tile, latent_x_overlap[j - 1], dim=-1)
+                if i < len(rows) - 1:
+                    tile = tile[..., : -latent_y_overlap[i], :]
+                if j < len(row) - 1:
+                    tile = tile[..., :, :-latent_x_overlap[j]]
+                result_row.append(tile)
+            result_rows.append(torch.cat(result_row, dim=-1))
+        return torch.cat(result_rows, dim=-2)
+
     def _normalize_pixels(self, pixels: torch.Tensor) -> torch.Tensor:
         """[0, 1] pixels -> ImageNet-normalized pixels (the encoder's input).
 
@@ -961,39 +1011,70 @@ class H3VideoVAE(nn.Module):
         std = self.pixel_std.to(device=pixels.device, dtype=torch.float32)
         return (pixels.to(torch.float32) - mean) / std
 
+    def _encode_temporal(self, pixels: torch.Tensor) -> torch.Tensor:
+        """Encode a clip ``[1, 3, T, H, W]`` in ``[0, 1]`` into (unnormalized) moments.
+
+        Mirrors ComfyUI's ``encode_temporal``: the clip is chunked into
+        ``clip_length``-frame pieces (the last one repeat-padded with its final
+        frame), each chunk encoded on its own (spatially tiled inside), the
+        latents concatenated along time and the trailing ``token_drop`` tokens
+        dropped.
+        """
+        moments: list[torch.Tensor] = []
+        for index in range(math.ceil(pixels.shape[2] / self.clip_length)):
+            clip = pixels[:, :, index * self.clip_length : (index + 1) * self.clip_length, :, :]
+            if clip.shape[2] < self.clip_length:
+                pad = clip[:, :, -1:].repeat(1, 1, self.clip_length - clip.shape[2], 1, 1)
+                clip = torch.cat((clip, pad), dim=2)
+            moments.append(self._adaptive_encode(self._normalize_pixels(clip.to(self.device))))
+        latent = torch.cat(moments, dim=2)
+        if self.token_drop > 0:
+            latent = latent[:, :, : -self.token_drop]
+        return latent
+
     @torch.inference_mode()
     def encode(self, pixels: torch.Tensor) -> torch.Tensor:
-        """Encode one keyframe into a normalized H3 video latent.
+        """Encode pixels into a normalized H3 video latent.
 
-        ``pixels`` is a single ``[H, W, 3]`` or ``[1, H, W, 3]`` frame in
-        ``[0, 1]`` (or ``[1, 3, H, W]`` / ``[1, 3, 1, H, W]``); the result is
-        ``[1, 24, 1, H/16, W/16]``, the same latent normalization the decoder
-        inverts. Mirrors ``MiniMaxH3VideoVAE.encode``'s single-frame path: the
-        causal CNN encoder, ``quant_conv``'s mean half, then mean/std.
+        A still ``[H, W, 3]`` / ``[1, H, W, 3]`` / ``[1, 3, H, W]`` /
+        ``[1, 3, 1, H, W]`` frame yields ``[1, 24, 1, H/16, W/16]`` (the
+        single-frame path). A clip ``[T, H, W, 3]`` / ``[1, T, H, W, 3]`` /
+        ``[1, 3, T, H, W]`` in ``[0, 1]`` runs the temporal-chunked encoder and
+        yields ``[1, 24, latent_t, H/16, W/16]``. Both mirror
+        ``MiniMaxH3VideoVAE.encode`` and share the latent normalization the
+        decoder inverts.
         """
         if self.encoder is None or self.quant_conv is None:
             raise RuntimeError("This video VAE checkpoint carries no encoder weights")
         if pixels.ndim == 3 and pixels.shape[-1] == 3:
             pixels = pixels.permute(2, 0, 1).unsqueeze(0).unsqueeze(2)
         elif pixels.ndim == 4 and pixels.shape[-1] == 3:
-            pixels = pixels[0].permute(2, 0, 1).unsqueeze(0).unsqueeze(2)
+            # [1, H, W, 3] is one frame; [T, H, W, 3] is a clip of T frames.
+            if pixels.shape[0] == 1:
+                pixels = pixels[0].permute(2, 0, 1).unsqueeze(0).unsqueeze(2)
+            else:
+                pixels = pixels.permute(3, 0, 1, 2).unsqueeze(0)
         elif pixels.ndim == 4 and pixels.shape[1] == 3:
             pixels = pixels.unsqueeze(2)
         elif pixels.ndim == 5 and pixels.shape[1] == 3:
             pass
         else:
-            raise ValueError("Keyframe pixels must be [H,W,3], [1,H,W,3], [1,3,H,W] or [1,3,1,H,W]")
-        if pixels.shape[0] != 1 or pixels.shape[2] != 1:
-            raise ValueError("MiniMax-H3 keyframes encode one frame at a time")
+            raise ValueError(
+                "Pixels must be [H,W,3], [1,H,W,3], [T,H,W,3], [1,3,H,W] or [1,3,T,H,W]"
+            )
+        if pixels.shape[0] != 1:
+            raise ValueError("MiniMax-H3 reference clips encode one batch at a time")
         height, width = pixels.shape[-2:]
         if height % self.vae_ratio or width % self.vae_ratio:
             raise ValueError(
-                f"Keyframe size {height}x{width} is not divisible by the VAE ratio {self.vae_ratio}"
+                f"Pixel size {height}x{width} is not divisible by the VAE ratio {self.vae_ratio}"
             )
-        normalized = self._normalize_pixels(pixels).to(self.device)
-        moments = self.quant_conv(self.encoder(normalized)).float()
-        mean = torch.chunk(moments, 2, dim=1)[0]
-        mean = mean[:, :, -1:, :, :]
+        if pixels.shape[2] == 1:
+            moments = self.quant_conv(self.encoder(self._normalize_pixels(pixels).to(self.device))).float()
+            mean = torch.chunk(moments, 2, dim=1)[0][:, :, -1:, :, :]
+        else:
+            moments = self._encode_temporal(pixels)
+            mean = torch.chunk(moments.float(), 2, dim=1)[0]
         latents_mean = self.latents_mean.view(1, -1, 1, 1, 1).to(mean)
         latents_std = self.latents_std.view(1, -1, 1, 1, 1).to(mean)
         return (mean - latents_mean) / latents_std

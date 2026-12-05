@@ -28,7 +28,9 @@ class H3WorkflowSpec:
     order: ``"first"`` stretches its keyframe onto the canvas and anchors it at
     frame 0, ``"last"`` cover-crops and anchors at the final frame. ``t2va``
     declares none, so a keyframe image attached to a ``t2va`` request is an
-    error rather than a silent no-op.
+    error rather than a silent no-op. ``refs`` is the ref2va side: an ordered
+    mix of reference images / videos / audio, which likewise is an error on a
+    workflow that declares none.
     """
 
     name: str
@@ -36,6 +38,7 @@ class H3WorkflowSpec:
     keyframes: bool  # does the denoise payload carry keyframe condition latents?
     keyframe_required: bool  # must a request supply at least one keyframe?
     anchors: tuple[str, ...] = ()
+    refs: bool = False  # does the conditioning carry reference blocks?
 
     def resolve_anchors(self, first_frame: Any, last_frame: Any) -> tuple[tuple[str, Any], ...]:
         """Pair the request's keyframes with their anchors, in packed order.
@@ -86,11 +89,24 @@ WORKFLOWS: dict[str, H3WorkflowSpec] = {
         keyframe_required=True,
         anchors=("first", "last"),
     ),
+    "ref2va": H3WorkflowSpec(
+        name="ref2va",
+        description=(
+            "Reference to video+audio: an ordered mix of reference images, video clips (with their "
+            "soundtracks) and standalone audio. References condition the Qwen3-VL presentation as "
+            "<Picture i> / <Video k> / <Audio j> and, with the VAEs, ride the packed sequence as "
+            "pinned reference blocks between the text and the targets."
+        ),
+        keyframes=False,
+        keyframe_required=False,
+        anchors=(),
+        refs=True,
+    ),
 }
 
 
 def get_workflow(name: str) -> H3WorkflowSpec:
-    """Look up a workflow by name (``t2va`` / ``fl2va``)."""
+    """Look up a workflow by name (``t2va`` / ``fl2va`` / ``ref2va``)."""
     try:
         return WORKFLOWS[name]
     except KeyError as exc:

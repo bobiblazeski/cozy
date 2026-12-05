@@ -110,6 +110,55 @@ def preprocess_image(
     )
 
 
+def process_video_block(
+    frames: torch.Tensor,
+    *,
+    patch_size: int = VISION_PATCH_SIZE,
+    temporal_patch: int = VISION_TEMPORAL_PATCH,
+    merge_size: int = VISION_MERGE_SIZE,
+    min_pixels: int = MIN_PIXELS,
+    max_pixels: int = MAX_PIXELS,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """[T, H, W, 3] frame pair -> (patches, grid_thw `[1, 3]`).
+
+    Mirrors ComfyUI's ``process_video_block`` (minimax text encoder, Research #3):
+    same smart resize / bilinear / normalize policy as ``preprocess_image``, but
+    the ``T`` frames fill the temporal patch instead of repeating one frame, so
+    ``grid_t`` stays 1 and the row width is ``3 * temporal_patch * patch^2`` =
+    1536.  ``T`` must be a multiple of ``temporal_patch`` (the tokenizer
+    repeat-pads an odd frame count before it pairs frames up).
+    """
+    if frames.ndim != 4 or frames.shape[-1] != 3:
+        raise ValueError("A Qwen3-VL video block must be [T, H, W, 3]")
+    if frames.shape[0] % temporal_patch:
+        raise ValueError(
+            f"A video block needs a multiple of {temporal_patch} frames, got {frames.shape[0]}"
+        )
+    blocks = frames.shape[0] // temporal_patch
+    images = frames.permute(0, 3, 1, 2)  # [T, 3, H, W]
+    height, width = images.shape[2:]
+    h_bar, w_bar = smart_resize(height, width, patch_size * merge_size, min_pixels, max_pixels)
+    resized = F.interpolate(
+        images, size=(h_bar, w_bar), mode="bilinear", align_corners=False
+    )
+    mean = torch.tensor(IMAGE_MEAN, device=resized.device, dtype=resized.dtype).view(1, 3, 1, 1)
+    std = torch.tensor(IMAGE_STD, device=resized.device, dtype=resized.dtype).view(1, 3, 1, 1)
+    normalized = (resized - mean) / std
+
+    grid_h, grid_w = h_bar // patch_size, w_bar // patch_size
+    patches = normalized.reshape(
+        blocks, temporal_patch, 3,
+        grid_h // merge_size, merge_size, patch_size,
+        grid_w // merge_size, merge_size, patch_size,
+    ).permute(0, 3, 6, 4, 7, 2, 1, 5, 8)
+    return (
+        patches.reshape(blocks * grid_h * grid_w, 3 * temporal_patch * patch_size * patch_size),
+        torch.tensor(
+            [[1, grid_h, grid_w]] * blocks, dtype=torch.long, device=frames.device
+        ),
+    )
+
+
 def num_image_tokens(grid_thw: torch.Tensor, merge_size: int = VISION_MERGE_SIZE) -> int:
     t, h, w = (int(v) for v in grid_thw.flatten().tolist())
     return t * h * w // (merge_size * merge_size)
@@ -372,6 +421,13 @@ class H3VisionEncoder(nn.Module):
     def encode(
         self, images: Sequence[torch.Tensor],
     ) -> tuple[list[torch.Tensor], list[list[torch.Tensor]], list[torch.Tensor]]:
+        """Run the tower over a batch of vision inputs.
+
+        Each input is one visual unit: a ``[H, W, 3]`` (or ``[1, H, W, 3]``)
+        image, or a ``[2, H, W, 3]`` frame pair (a ref2va video block). Both
+        share the same forward path — ``grid_t = 1`` either way — so a ref2va
+        presentation mixes them freely in one ``encode`` call.
+        """
         if not images:
             return [], [[] for _ in VISION_LAYERS], []
         if not self._loaded:
@@ -379,7 +435,17 @@ class H3VisionEncoder(nn.Module):
         device, dtype = self.device, self.dtype
         patches, grids = [], []
         for image in images:
-            x, grid = preprocess_image(image.to(device))
+            if image.ndim == 3 and image.shape[-1] == 3:
+                x, grid = preprocess_image(image.to(device))
+            elif image.ndim == 4 and image.shape[0] == 1 and image.shape[-1] == 3:
+                x, grid = preprocess_image(image[0].to(device))
+            elif image.ndim == 4 and image.shape[0] == VISION_TEMPORAL_PATCH and image.shape[-1] == 3:
+                x, grid = process_video_block(image.to(device))
+            else:
+                raise ValueError(
+                    "A Qwen3-VL vision input must be [H,W,3], [1,H,W,3] or [2,H,W,3], "
+                    f"got {tuple(image.shape)}"
+                )
             patches.append(x.to(dtype))
             grids.append(grid.to(device))
         flat = torch.cat(patches, dim=0)

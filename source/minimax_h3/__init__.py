@@ -51,6 +51,8 @@ from .transformer import (
     KeyframeConditioning,
     PackedLayout,
     PackedLayoutBuilder,
+    ReferenceBlock,
+    ReferenceConditioning,
     build_rope_table,
     pack_audio,
     patchify_video,
@@ -60,9 +62,9 @@ from .transformer import (
     VISUAL_COND_TIMESTEP,
 )
 from .text_encoder import H3TextEncoder
-from .vision_encoder import H3VisionEncoder
+from .vision_encoder import H3VisionEncoder, process_video_block
 from .video_vae import H3VideoVAE, video_temporal_config
-from .audio_vae import H3AudioVAE
+from .audio_vae import H3AudioVAE, resample_waveform
 from .decode import VideoOutput, create_video, decode_video_tiled, save_video
 from .loaders import (
     build_components,
@@ -77,8 +79,11 @@ from .pipeline import (
     Conditioning,
     H3FL2VAPipeline,
     H3Pipeline,
+    H3ReferenceToVideoPipeline,
     MiniMaxH3ComfyPipeline,
     ResolvedKeyframe,
+    ResolvedReference,
+    adapt_canvas,
     prepare_keyframe_image,
 )
 
@@ -119,6 +124,8 @@ __all__ = [
     "H3Transformer",
     "PackedLayout",
     "PackedLayoutBuilder",
+    "ReferenceBlock",
+    "ReferenceConditioning",
     "build_rope_table",
     "patchify_video",
     "unpatchify_video",
@@ -126,9 +133,12 @@ __all__ = [
     "unpack_audio",
     "time_shift_sigma",
     "H3TextEncoder",
+    "H3VisionEncoder",
+    "process_video_block",
     "H3VideoVAE",
     "video_temporal_config",
     "H3AudioVAE",
+    "resample_waveform",
     "VideoOutput",
     "create_video",
     "decode_video_tiled",
@@ -142,4 +152,10 @@ __all__ = [
     "Conditioning",
     "H3Pipeline",
     "MiniMaxH3ComfyPipeline",
+    "H3FL2VAPipeline",
+    "H3ReferenceToVideoPipeline",
+    "ResolvedKeyframe",
+    "ResolvedReference",
+    "adapt_canvas",
+    "prepare_keyframe_image",
 ]

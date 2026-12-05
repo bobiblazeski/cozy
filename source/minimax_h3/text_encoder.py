@@ -298,6 +298,115 @@ class H3TextEncoder(nn.Module):
             "merged": merged,
             "deepstack": deepstack,
             "mask": mask,
+            "workflow": "fl2va",
+        }
+
+    def build_ref_presentation(self, prompt: str, ref_items: Sequence[dict[str, Any]]):
+        """Tokenize MiniMax-H3's ref2va presentation and run the vision tower.
+
+        ``ref_items`` is the ordered mix of references, exactly the
+        ``minimax_ref_items`` list the node builds: images in slot order, then
+        videos (each soundtrack's ``<Audio j>`` label emitted immediately
+        before its ``<Video k>``), then standalone audio. Ordinals are 1-based
+        per type, so the prompt refers to them as ``<Picture i>``,
+        ``<Video k>`` / ``<Audio j>``. Every item is one of::
+
+            {"type": "image", "data": [H, W, 3]}                       # one vision block
+            {"type": "video", "data": [T, H, W, 3], "timestamps": [t]} # T/2 vision blocks
+            {"type": "audio"}                                          # label only
+
+        A video's frames arrive sampled at 2 fps; an odd count is repeat-padded
+        (last frame + last timestamp duplicated) so every temporal patch holds
+        two frames, and each 2-frame block is preceded by its midpoint
+        timestamp ``"<T.T seconds>"``. Then the prompt verbatim (raw token ids,
+        no chat template). Vision rows (pads + both flanking markers) carry
+        modality tag 0; every other row is text (tag 1), the widening ComfyUI's
+        ``token_tags_from_embeds_info`` applies.
+        """
+        if self.tokenizer is None:
+            raise RuntimeError("Qwen3-VL tokenizer has been unloaded")
+        # First pass: pair every video's frames into temporal blocks and run
+        # the tower over all vision inputs at once, in presentation order.
+        video_blocks: list[tuple[list[torch.Tensor], list[float]]] = []
+        vision_inputs: list[torch.Tensor] = []
+        for item in ref_items:
+            if item["type"] == "image":
+                vision_inputs.append(item["data"])
+            elif item["type"] == "video":
+                frames = item["data"]
+                timestamps = item.get("timestamps")
+                if timestamps is None:
+                    timestamps = [i / 2.0 for i in range(frames.shape[0])]
+                if frames.shape[0] % 2 == 1:  # repeat-pad to a temporal patch of 2
+                    frames = torch.cat([frames, frames[-1:]], dim=0)
+                    timestamps = list(timestamps) + [timestamps[-1]]
+                pairs = [frames[index : index + 2] for index in range(0, frames.shape[0], 2)]
+                video_blocks.append((pairs, list(timestamps)))
+                vision_inputs.extend(pairs)
+        merged, deepstack, grids = self.vision.encode(vision_inputs)
+
+        ids: list[int] = []
+        tags: list[int] = []
+        spans: list[tuple[int, int]] = []
+        counters = {"image": 0, "audio": 0, "video": 0}
+        grid_cursor = block_cursor = 0
+        for item in ref_items:
+            kind = item["type"]
+            counters[kind] += 1
+            if kind == "audio":
+                label = self.tokenizer(
+                    f"<Audio {counters['audio']}>: ", add_special_tokens=False
+                )["input_ids"]
+                ids += label
+                tags += [TEXT_TAG] * len(label)
+                continue
+            if kind == "image":
+                label = self.tokenizer(
+                    f"<Picture {counters['image']}>: ", add_special_tokens=False
+                )["input_ids"]
+            elif kind == "video":
+                label = self.tokenizer(
+                    f"<Video {counters['video']}>: ", add_special_tokens=False
+                )["input_ids"]
+            else:
+                raise ValueError(f"Unknown MiniMax-H3 reference type {kind!r}")
+            ids += label
+            tags += [TEXT_TAG] * len(label)
+            if kind == "image":
+                count = num_image_tokens(grids[grid_cursor])
+                grid_cursor += 1
+                ids += [VISION_START] + [IMAGE_PAD] * count + [VISION_END]
+                tags += [VIDEO_TAG] * (count + 2)
+                # the mrope spans and the deepstack/mask rows cover the pads only
+                spans.append((len(ids) - count - 1, count))
+            else:
+                pairs, timestamps = video_blocks[block_cursor]
+                block_cursor += 1
+                for index in range(len(pairs)):
+                    count = num_image_tokens(grids[grid_cursor])
+                    grid_cursor += 1
+                    block_ts = (timestamps[2 * index] + timestamps[2 * index + 1]) / 2.0
+                    stamp = self.tokenizer(
+                        f"<{block_ts:.1f} seconds>", add_special_tokens=False
+                    )["input_ids"]
+                    ids += stamp + [VISION_START] + [IMAGE_PAD] * count + [VISION_END]
+                    tags += [TEXT_TAG] * len(stamp) + [VIDEO_TAG] * (count + 2)
+                    spans.append((len(ids) - count - 1, count))
+        prompt_ids = self.tokenizer(prompt, add_special_tokens=False)["input_ids"]
+        ids += prompt_ids
+        tags += [TEXT_TAG] * len(prompt_ids)
+        mask = torch.zeros(len(ids), dtype=torch.bool, device=self.device)
+        for start, count in spans:
+            mask[start : start + count] = True
+        return {
+            "input_ids": torch.tensor(ids, dtype=torch.long, device=self.device),
+            "token_tags": torch.tensor(tags, dtype=torch.long, device="cpu"),
+            "spans": spans,
+            "grids": grids,
+            "merged": merged,
+            "deepstack": deepstack,
+            "mask": mask,
+            "workflow": "ref2va",
         }
 
     def _mrope_matrix(self, sequence: int, spans, grids) -> torch.Tensor:
@@ -340,16 +449,33 @@ class H3TextEncoder(nn.Module):
         ).reshape(1, 1, sequence, half, 2, 2)
 
     @torch.inference_mode()
-    def encode(self, prompt: str, images: Sequence[torch.Tensor] | None = None) -> dict[str, Any]:
+    def encode(
+        self,
+        prompt: str,
+        images: Sequence[torch.Tensor] | None = None,
+        ref_items: Sequence[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
         if not self._loaded or self.tokenizer is None:
             raise RuntimeError("Qwen3-VL encoder has been unloaded")
+        if ref_items:
+            presentation = self.build_ref_presentation(prompt, ref_items)
+            if presentation["spans"]:
+                return self.encode_ids(presentation["input_ids"], visual=presentation)
+            # Audio-only references: their labels ride the sequence but no
+            # vision block exists, so the presentation stays plain text.
+            return self.encode_ids(presentation["input_ids"], workflow="ref2va")
         if images:
             presentation = self.build_presentation(prompt, images)
             return self.encode_ids(presentation["input_ids"], visual=presentation)
         return self.encode_ids(self.tokenize(prompt))
 
     @torch.inference_mode()
-    def encode_ids(self, token_ids: torch.Tensor, visual: dict[str, Any] | None = None) -> dict[str, Any]:
+    def encode_ids(
+        self,
+        token_ids: torch.Tensor,
+        visual: dict[str, Any] | None = None,
+        workflow: str | None = None,
+    ) -> dict[str, Any]:
         if not self._loaded:
             raise RuntimeError("Qwen3-VL encoder has been unloaded")
         with torch.inference_mode():
@@ -374,6 +500,10 @@ class H3TextEncoder(nn.Module):
             tags = visual["token_tags"] if visual is not None else torch.ones(
                 hidden.shape[1], dtype=torch.long, device="cpu"
             )
+            if visual is not None:
+                resolved = workflow or visual.get("workflow", "fl2va")
+            else:
+                resolved = workflow or "t2va"
             return {
                 "embeddings": hidden,
                 "token_tags": tags,
@@ -381,7 +511,7 @@ class H3TextEncoder(nn.Module):
                 "encoder": self.checkpoint.name,
                 "quantization": "nvfp4_awq",
                 "layers_executed": NUM_LAYERS,
-                "workflow": "fl2va" if visual is not None else "t2va",
+                "workflow": resolved,
             }
 
     # -- lifecycle ---------------------------------------------------------

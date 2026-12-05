@@ -33,6 +33,10 @@ SEG_TAG = {
     "audio": AUDIO_TAG,
     "cond": VIDEO_TAG,
     "cond_audio": AUDIO_TAG,
+    # ref2va: reference image/video rows are pinned video-condition rows and
+    # reference (soundtrack / standalone) audio rows are pinned audio ones.
+    "ref_img": VIDEO_TAG,
+    "ref_audio": AUDIO_TAG,
 }
 
 # The video VAE's token clock: 5/3 rescale over a (1, 4, 4, 4, 4) frame pattern.
@@ -342,7 +346,12 @@ class Segment:
 
 @dataclass(frozen=True)
 class PackedLayout:
-    """The packed sequence `[text | cond rows | audio | video]` for one request.
+    """The packed sequence for one request, in ComfyUI's order.
+
+    t2va:   ``[text | target audio | target video]``
+    fl2va:  ``[text | keyframe cond rows | target audio | target video]``
+    ref2va: ``[text | reference blocks (ref_img / ref_audio) | target audio |
+    target video]``
 
     ``img_update`` / ``audio_update`` mark, per video/audio row, whether the
     sampler writes it (generated rows, ``True``) or the row is pinned
@@ -392,6 +401,11 @@ def _video_t_grid(count: int, origin: float) -> torch.Tensor:
         dtype=torch.float64,
     )
     return float(origin) + torch.cat((torch.zeros(1, dtype=torch.float64), spans[:-1].cumsum(0)))
+
+
+def _video_t_spans(count: int) -> list[float]:
+    """The temporal span of each of ``count`` video latent frames."""
+    return [FRAME_RESCALE * FRAME_PER_TOKEN[i % len(FRAME_PER_TOKEN)] for i in range(count)]
 
 
 def _frame_grid(height: int, width: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -489,11 +503,127 @@ class KeyframeConditioning:
         )
 
 
+@dataclass(frozen=True)
+class ReferenceBlock:
+    """One ref2va reference block: its VAE latents and its kind.
+
+    ``kind`` mirrors the node's payload block: ``"image"`` / ``"audio"`` /
+    ``"video"`` / ``"video_audio"``. The geometry the layout needs is read off
+    the latents — ``latent_h``/``latent_w`` from the video latent's spatial
+    shape, ``latent_t`` from its temporal one and ``ref_audio_t`` from the
+    audio latent's — so a block is just the encoded references.
+    """
+
+    kind: str
+    latent: torch.Tensor | None = None  # [1, 24, T, h, w] normalized video latent
+    audio_latent: torch.Tensor | None = None  # [1, 32, 2, T] normalized audio latent
+
+    @property
+    def latent_t(self) -> int:
+        return int(self.latent.shape[2]) if self.latent is not None else 0
+
+    @property
+    def latent_h(self) -> int:
+        return int(self.latent.shape[3]) if self.latent is not None else 0
+
+    @property
+    def latent_w(self) -> int:
+        return int(self.latent.shape[4]) if self.latent is not None else 0
+
+    @property
+    def ref_audio_t(self) -> int:
+        return int(self.audio_latent.shape[-1]) if self.audio_latent is not None else 0
+
+    def t_span(self) -> float:
+        """The block's advance of the target timeline (ComfyUI's ``_ref_t_span``)."""
+        if self.kind == "image":
+            return 1.0
+        if self.kind == "audio":
+            return float(self.ref_audio_t)
+        if self.kind in ("video", "video_audio"):
+            return max(float(self.ref_audio_t), float(sum(_video_t_spans(self.latent_t))))
+        raise ValueError(f"Unknown reference block kind {self.kind!r}")
+
+    def to_payload(self) -> dict[str, Any]:
+        latent = self.latent
+        audio_latent = self.audio_latent
+        return {
+            "kind": self.kind,
+            "latent": latent.detach().cpu() if isinstance(latent, torch.Tensor) else None,
+            "audio_latent": (
+                audio_latent.detach().cpu() if isinstance(audio_latent, torch.Tensor) else None
+            ),
+        }
+
+    @classmethod
+    def from_payload(cls, payload: dict[str, Any]) -> "ReferenceBlock":
+        return cls(
+            kind=payload["kind"],
+            latent=payload.get("latent"),
+            audio_latent=payload.get("audio_latent"),
+        )
+
+
+class ReferenceConditioning:
+    """The denoise payload of a ref2va request: the ordered reference blocks.
+
+    Mirrors ComfyUI's ``minimax_refs`` conditioning value plus the payload
+    fields it feeds: the blocks in request order (their latents concatenate
+    into ``cond_video_latents`` / ``cond_audio_latents``), the presentation's
+    per-token tags, and the noise-augmentation levels + seeds the pinned rows
+    are rebuilt with every step.
+    """
+
+    def __init__(
+        self,
+        blocks: Sequence[ReferenceBlock] | None = None,
+        *,
+        token_tags: torch.Tensor | None = None,
+        visual_cond_noise_aug: float = VISUAL_COND_TIMESTEP,
+        audio_cond_noise_aug: float = AUDIO_COND_TIMESTEP,
+        seed: int = 0,
+    ) -> None:
+        self.blocks = list(blocks or [])
+        self.token_tags = token_tags
+        self.visual_cond_noise_aug = float(visual_cond_noise_aug)
+        self.audio_cond_noise_aug = float(audio_cond_noise_aug)
+        self.seed = int(seed)
+
+    @property
+    def video_latents(self) -> list[torch.Tensor]:
+        return [block.latent for block in self.blocks if block.latent is not None]
+
+    @property
+    def audio_latents(self) -> list[torch.Tensor]:
+        return [block.audio_latent for block in self.blocks if block.audio_latent is not None]
+
+    def to_payload(self) -> dict[str, Any]:
+        return {
+            "blocks": [block.to_payload() for block in self.blocks],
+            "visual_cond_noise_aug": self.visual_cond_noise_aug,
+            "audio_cond_noise_aug": self.audio_cond_noise_aug,
+            "seed": self.seed,
+        }
+
+    @classmethod
+    def from_payload(
+        cls, payload: dict[str, Any], token_tags: torch.Tensor | None = None
+    ) -> "ReferenceConditioning":
+        return cls(
+            blocks=[ReferenceBlock.from_payload(block) for block in payload.get("blocks") or []],
+            token_tags=token_tags,
+            visual_cond_noise_aug=float(payload.get("visual_cond_noise_aug", VISUAL_COND_TIMESTEP)),
+            audio_cond_noise_aug=float(payload.get("audio_cond_noise_aug", AUDIO_COND_TIMESTEP)),
+            seed=int(payload.get("seed", 0)),
+        )
+
+
 def _tag_runs(start: int, stop: int, row_base: int, tags: Sequence[int]) -> list[tuple[int, int, int]]:
     """One AdaLN segment per run of equal modality tags over ``[start, stop)``.
 
-    The text span of a fl2va presentation mixes tags (the vision pads carry the
-    video modality), so the modulation rows split where the tag changes.
+    The text span of a fl2va/ref2va presentation mixes tags (the vision pads
+    carry the video modality), so the modulation rows split where the tag
+    changes.
     """
     runs: list[tuple[int, int, int]] = []
     run_start = 0
@@ -519,6 +649,7 @@ class PackedLayoutBuilder:
         latent_w: int,
         audio_t: int,
         keyframes: Sequence[Keyframe] = (),
+        refs: Sequence[ReferenceBlock] = (),
     ) -> PackedLayout:
         if min(text_len, latent_t, latent_h, latent_w, audio_t) < 1:
             raise ValueError("Packed layout needs positive text, video and audio extents")
@@ -529,8 +660,11 @@ class PackedLayoutBuilder:
 
         # t2va: [text | target audio | target video]; fl2va inserts the pinned
         # keyframe condition rows (and their audio, if any) right after text.
-        # No references in either case, so the target timeline starts where the
-        # text ends: cursor = text_len for both cond rows and target rows.
+        # ref2va packs the reference blocks between text and the targets, and
+        # they advance the target-timeline cursor (`cursor` starts at text_len);
+        # the target audio and target video always come last, sharing it. With
+        # both keyframes and refs (ComfyUI's AddGuide on a ref2va run) the
+        # keyframe rows pack first but anchor past the refs' time spans.
         positions: list[torch.Tensor] = [
             torch.stack(
                 (
@@ -547,8 +681,14 @@ class PackedLayoutBuilder:
         audio_pos: list[torch.Tensor] = [torch.zeros(0, dtype=torch.long)]
         audio_update: list[torch.Tensor] = [torch.zeros(0, dtype=torch.bool)]
         row = text_len
+        # The target timeline starts after every reference block's time span.
+        target_audio_w = (float(w_grid[0]), float(w_grid[-1]))
+        cursor = float(text_len)
+        for block in refs:
+            cursor += block.t_span()
+
         for keyframe in keyframes:
-            cond_t = float(text_len) + FRAME_RESCALE * keyframe.resolved_frame_index
+            cond_t = cursor + FRAME_RESCALE * keyframe.resolved_frame_index
             latent = keyframe.latent
             if latent.ndim != 5 or latent.shape[0] != 1:
                 raise ValueError("A keyframe latent must have shape [1, C, T, H, W]")
@@ -564,16 +704,66 @@ class PackedLayoutBuilder:
             img_update.append(torch.zeros(rows, dtype=torch.bool))
             row += rows
 
+        # ComfyUI resets the cursor for the packing pass: the keyframes above
+        # anchored past the refs' spans, the blocks themselves start at text.
+        cursor = float(text_len)
+        for block in refs:
+            kind = block.kind
+            if kind == "image":
+                # A still reference sits at the cursor on its own spatial grid.
+                r_frame, _ = _frame_grid(block.latent_h, block.latent_w)
+                n = r_frame.shape[0]
+                g = torch.empty(n, 3, dtype=torch.float64)
+                g[:, 0] = cursor
+                g[:, 1:] = r_frame
+                segments.append(("ref_img", n))
+                positions.append(g)
+                img_pos.append(torch.arange(row, row + n))
+                img_update.append(torch.zeros(n, dtype=torch.bool))
+                row += n
+                cursor += 1.0
+            elif kind == "audio":
+                rt = block.ref_audio_t
+                if rt > 0:
+                    segments.append(("ref_audio", rt * 2))
+                    positions.append(_audio_grid(cursor, rt, *target_audio_w))
+                    audio_pos.append(torch.arange(row, row + rt * 2))
+                    audio_update.append(torch.zeros(rt * 2, dtype=torch.bool))
+                    row += rt * 2
+                cursor += float(rt)
+            elif kind in ("video", "video_audio"):
+                # The block's audio rows pack immediately before its video
+                # rows, both sharing the cursor origin.
+                rt, vt = block.ref_audio_t, block.latent_t
+                r_frame, r_w_grid = _frame_grid(block.latent_h, block.latent_w)
+                if rt > 0:
+                    segments.append(("ref_audio", rt * 2))
+                    positions.append(_audio_grid(cursor, rt, float(r_w_grid[0]), float(r_w_grid[-1])))
+                    audio_pos.append(torch.arange(row, row + rt * 2))
+                    audio_update.append(torch.zeros(rt * 2, dtype=torch.bool))
+                    row += rt * 2
+                n = vt * r_frame.shape[0]
+                segments.append(("ref_img", n))
+                positions.append(_video_grid(vt, r_frame, cursor))
+                img_pos.append(torch.arange(row, row + n))
+                img_update.append(torch.zeros(n, dtype=torch.bool))
+                row += n
+                cursor += max(float(rt), float(sum(_video_t_spans(vt))))
+            else:
+                raise ValueError(f"Unknown reference block kind {kind!r}")
+
         audio_rows = audio_t * 2
         segments.append(("audio", audio_rows))
-        positions.append(_audio_grid(float(text_len), audio_t, float(w_grid[0]), float(w_grid[-1])))
+        # The target audio and target video always come last, sharing the
+        # final cursor the reference blocks advanced the timeline to.
+        positions.append(_audio_grid(cursor, audio_t, float(w_grid[0]), float(w_grid[-1])))
         audio_pos.append(torch.arange(row, row + audio_rows))
         audio_update.append(torch.ones(audio_rows, dtype=torch.bool))
         row += audio_rows
 
         video_rows = latent_t * frame_rows
         segments.append(("video", video_rows))
-        positions.append(_video_grid(latent_t, frame, float(text_len)))
+        positions.append(_video_grid(latent_t, frame, cursor))
         img_pos.append(torch.arange(row, row + video_rows))
         img_update.append(torch.ones(video_rows, dtype=torch.bool))
         row += video_rows
@@ -583,7 +773,7 @@ class PackedLayoutBuilder:
         for kind, count in segments:
             absolute.append(Segment(kind, offset, offset + count))
             offset += count
-        if keyframes:
+        if keyframes or refs:
             return PackedLayout(
                 text_len,
                 latent_t,
@@ -659,6 +849,39 @@ def unpack_audio(rows: torch.Tensor, channels: int = 2) -> torch.Tensor:
         raise ValueError("Packed audio row count must be divisible by stereo channel count")
     frames = rows.shape[0] // channels
     return rows.reshape(channels, frames, rows.shape[-1]).permute(2, 0, 1).unsqueeze(0)
+
+
+def _condition_video_rows(latents, aug: float, seed: int, device: torch.device) -> torch.Tensor | None:
+    """Concatenated visual condition rows (patchified, noise-augmented).
+
+    Mirrors ComfyUI's ``_cond_video_rows``: each condition latent is
+    patchified on its own and mixed toward its noise-augmentation level with a
+    fresh CPU generator restarted from the request seed, so the same seed
+    reproduces the same conditioning on any device. The row order is the
+    payload's: keyframes first, then references in block order.
+    """
+    rows = []
+    for latent in latents:
+        row = patchify_video(latent.to(torch.float32), (1, 2, 2))
+        if aug < 1.0:
+            generator = torch.Generator("cpu").manual_seed(seed)
+            noise = torch.randn(row.shape, generator=generator, dtype=torch.float32)
+            row = aug * row + (1.0 - aug) * noise.to(row.device)
+        rows.append(row.to(device))
+    return torch.cat(rows, dim=0) if rows else None
+
+
+def _condition_audio_rows(latents, aug: float, seed: int, device: torch.device) -> torch.Tensor | None:
+    """Concatenated audio condition rows, the stereo twin of the video path."""
+    rows = []
+    for latent in latents:
+        row = pack_audio(latent.to(torch.float32))
+        if aug < 1.0:
+            generator = torch.Generator("cpu").manual_seed(seed)
+            noise = torch.randn(row.shape, generator=generator, dtype=torch.float32)
+            row = aug * row + (1.0 - aug) * noise.to(row.device)
+        rows.append(row.to(device))
+    return torch.cat(rows, dim=0) if rows else None
 
 
 # ---------------------------------------------------------------------------
@@ -793,26 +1016,21 @@ class H3Transformer(nn.Module):
 
     # -- forward -----------------------------------------------------------
 
-    def _cond_video_rows(self, keyframes: KeyframeConditioning | None, device: torch.device) -> torch.Tensor | None:
-        """Concatenated keyframe condition rows (patchified, noise-augmented).
+    @staticmethod
+    def _cond_audio_rows(
+        latents: Sequence[torch.Tensor], aug: float, seed: int, device: torch.device
+    ) -> torch.Tensor | None:
+        """The audio condition rows (see ``_condition_audio_rows``)."""
+        return _condition_audio_rows(latents, aug, seed, device)
 
-        Mirrors ComfyUI's ``_cond_video_rows``: each condition latent is
-        patchified on its own and mixed toward its noise-augmentation level
-        with a fresh CPU generator restarted from the request seed, so the same
-        seed reproduces the same conditioning on any device.
-        """
+    @torch.inference_mode()
+    def _cond_video_rows(self, keyframes: KeyframeConditioning | None, device: torch.device) -> torch.Tensor | None:
+        """The keyframe path's condition rows (see ``_condition_video_rows``)."""
         if keyframes is None or not keyframes.latents:
             return None
-        rows = []
-        for latent in keyframes.latents:
-            row = patchify_video(latent.to(torch.float32), self.config.patch_size)
-            aug = keyframes.visual_cond_noise_aug
-            if aug < 1.0:
-                generator = torch.Generator("cpu").manual_seed(keyframes.seed)
-                noise = torch.randn(row.shape, generator=generator, dtype=torch.float32)
-                row = aug * row + (1.0 - aug) * noise.to(row.device)
-            rows.append(row.to(device))
-        return torch.cat(rows, dim=0) if rows else None
+        return _condition_video_rows(
+            keyframes.latents, keyframes.visual_cond_noise_aug, keyframes.seed, device
+        )
 
     def _embed(
         self,
@@ -821,15 +1039,31 @@ class H3Transformer(nn.Module):
         context: torch.Tensor,
         layout: PackedLayout,
         keyframes: KeyframeConditioning | None = None,
+        refs: ReferenceConditioning | None = None,
     ) -> torch.Tensor:
         dtype = context.dtype
         video_rows = patchify_video(video.to(torch.float32), self.config.patch_size)
-        cond_video_rows = self._cond_video_rows(keyframes, video.device)
+        # The payload lists concatenate keyframes then refs in block order; the
+        # layout's update masks decide which packed rows those latents fill.
+        video_latents = list(keyframes.latents) if keyframes is not None else []
+        audio_latents: list[torch.Tensor] = []
+        if refs is not None:
+            video_latents = video_latents + refs.video_latents
+            audio_latents = list(refs.audio_latents)
+        video_aug = (
+            keyframes.visual_cond_noise_aug if keyframes is not None
+            else refs.visual_cond_noise_aug if refs is not None else VISUAL_COND_TIMESTEP
+        )
+        video_seed = keyframes.seed if keyframes is not None else (refs.seed if refs is not None else 0)
+        cond_video_rows = (
+            _condition_video_rows(video_latents, video_aug, video_seed, video.device)
+            if video_latents else None
+        )
         if cond_video_rows is not None:
             # The packed video block is [cond rows | generated rows]; the
             # rows-only sampler lives in the generated half of it.
             if layout.img_update is None:
-                raise RuntimeError("Keyframe conditioning needs a layout with condition rows")
+                raise RuntimeError("Conditioning latents need a layout with condition rows")
             img_update = layout.img_update.to(video.device)
             if cond_video_rows.shape[0] != int((~img_update).sum()):
                 raise ValueError(
@@ -845,6 +1079,27 @@ class H3Transformer(nn.Module):
             all_video_rows = video_rows
         video_rows = self.video_patch_proj(all_video_rows).to(dtype)
         audio_rows = pack_audio(audio.to(torch.float32))
+        if audio_latents:
+            # The packed audio block is [cond audio rows | generated rows].
+            audio_aug = refs.audio_cond_noise_aug if refs is not None else AUDIO_COND_TIMESTEP
+            audio_seed = (refs.seed + 1) if refs is not None else 1
+            cond_audio_rows = _condition_audio_rows(audio_latents, audio_aug, audio_seed, video.device)
+            if cond_audio_rows is None:  # pragma: no cover - audio_latents is non-empty here
+                raise RuntimeError("Reference audio conditioning produced no rows")
+            if layout.audio_update is None:
+                raise RuntimeError("Reference audio conditioning needs a layout with audio rows")
+            audio_update = layout.audio_update.to(video.device)
+            if cond_audio_rows.shape[0] != int((~audio_update).sum()):
+                raise ValueError(
+                    f"Reference audio conditioning packs into {cond_audio_rows.shape[0]} rows, but the "
+                    f"layout reserved {int((~audio_update).sum())}"
+                )
+            all_audio_rows = torch.empty(
+                audio_update.shape[0], audio_rows.shape[1], dtype=torch.float32, device=video.device
+            )
+            all_audio_rows[~audio_update] = cond_audio_rows
+            all_audio_rows[audio_update] = audio_rows
+            audio_rows = all_audio_rows
         audio_rows = self.audio_patch_proj(audio_rows).to(dtype)
         text = context[0]
         if text.shape[-1] != self.config.hidden_size:
@@ -860,10 +1115,10 @@ class H3Transformer(nn.Module):
             count = segment.stop - segment.start
             if segment.kind == "text":
                 hidden[segment.start:segment.stop] = text
-            elif segment.kind in ("cond", "video"):
+            elif segment.kind in ("cond", "ref_img", "video"):
                 hidden[segment.start:segment.stop] = video_rows[video_cursor : video_cursor + count]
                 video_cursor += count
-            else:  # audio / cond_audio
+            else:  # audio / cond_audio / ref_audio
                 hidden[segment.start:segment.stop] = audio_rows[audio_cursor : audio_cursor + count]
                 audio_cursor += count
         return hidden
@@ -903,13 +1158,17 @@ class H3Transformer(nn.Module):
         *,
         prefetch: bool = True,
         keyframes: KeyframeConditioning | None = None,
+        refs: ReferenceConditioning | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """One model evaluation at `sigma`; returns `(video_velocity, audio_velocity)`.
 
-        With `keyframes` the packed sequence grows the pinned condition rows
-        right after the text span and the stream timesteps gain the condition
-        row's own pinned level; the sampler's latents stay pure generated rows,
-        so the returned velocities slice straight off the target segments.
+        With `keyframes` (fl2va) the packed sequence grows the pinned condition
+        rows right after the text span; with `refs` (ref2va) it grows the
+        reference blocks between text and the targets, and the target timeline
+        moves past their time spans. In both cases the stream timesteps gain
+        the condition rows' own pinned levels; the sampler's latents stay pure
+        generated rows, so the returned velocities slice straight off the
+        target segments.
         """
         if self.global_device != video.device:
             raise RuntimeError(
@@ -929,6 +1188,7 @@ class H3Transformer(nn.Module):
             latent_w=latent_w,
             audio_t=audio_t,
             keyframes=keyframes.keyframes if keyframes is not None else (),
+            refs=refs.blocks if refs is not None else (),
         )
         video_sigma = torch.as_tensor(float(sigma), dtype=torch.float32, device=video.device)
         audio_sigma = time_shift_sigma(video_sigma, self.sigma_shift_video, self.sigma_shift_audio)
@@ -941,28 +1201,44 @@ class H3Transformer(nn.Module):
         audio_timestep = float(1.0 - audio_sigma)
         # Distinct timesteps are known analytically: text follows video, the
         # audio stream runs its own shifted schedule, and the condition rows
-        # stay pinned at their noise-augmentation level (ComfyUI's 0.999).
-        aug = keyframes.visual_cond_noise_aug if keyframes is not None else VISUAL_COND_TIMESTEP
+        # (keyframes and references alike) stay pinned at their own
+        # noise-augmentation level (ComfyUI's 0.999 / 1.0).
+        if keyframes is not None:
+            visual_aug, audio_aug = keyframes.visual_cond_noise_aug, AUDIO_COND_TIMESTEP
+        elif refs is not None:
+            visual_aug, audio_aug = refs.visual_cond_noise_aug, refs.audio_cond_noise_aug
+        else:
+            visual_aug, audio_aug = VISUAL_COND_TIMESTEP, AUDIO_COND_TIMESTEP
         kind_time = {
             "text": video_t,
             "video": video_t,
             "audio": audio_timestep,
-            "cond": max(video_t, aug),
-            "cond_audio": max(audio_timestep, AUDIO_COND_TIMESTEP),
+            "cond": max(video_t, visual_aug),
+            "cond_audio": max(audio_timestep, audio_aug),
+            "ref_img": max(video_t, visual_aug),
+            "ref_audio": max(audio_timestep, audio_aug),
         }
         times = sorted({video_t, audio_timestep} | {kind_time[segment.kind] for segment in layout.segments})
         time_rows = {value: index for index, value in enumerate(times)}
+        # The presentation's per-token tags ride on the conditioning payload;
+        # the text span then splits into tag runs (ComfyUI's _tag_runs).
+        if keyframes is not None:
+            token_tags = keyframes.token_tags
+        elif refs is not None:
+            token_tags = refs.token_tags
+        else:
+            token_tags = None
         mod_segments: list[tuple[int, int, int]] = []
         for segment in layout.segments:
             row_base = time_rows[kind_time[segment.kind]] * 3
-            if segment.kind == "text" and keyframes is not None and keyframes.token_tags is not None:
+            if segment.kind == "text" and token_tags is not None:
                 mod_segments.extend(
-                    _tag_runs(segment.start, segment.stop, row_base, keyframes.token_tags.tolist())
+                    _tag_runs(segment.start, segment.stop, row_base, token_tags.tolist())
                 )
             else:
                 mod_segments.append((segment.start, segment.stop, row_base + SEG_TAG[segment.kind]))
 
-        hidden = self._embed(video, audio_for_model, conditioning, layout, keyframes)
+        hidden = self._embed(video, audio_for_model, conditioning, layout, keyframes, refs)
         t_emb = self._time_embedding(times)
         rope = build_rope_table(layout.position_ids, self.rope_inv_freq, hidden.dtype, video.device)
         for index in range(len(self.blocks)):

@@ -12,12 +12,14 @@ releases them afterwards, so the four large components never coexist on an
 8 GB GPU. ``ComponentsManager`` is the registry that resolves them by name.
 
 One pipeline serves every workflow: ``workflow=`` selects the conditioning
-through the ``WORKFLOWS`` registry (``t2va`` default, ``fl2va`` for keyframes)
-and never swaps a checkpoint or component.
+through the ``WORKFLOWS`` registry (``t2va`` default, ``fl2va`` for keyframes,
+``ref2va`` for reference images / videos / audio) and never swaps a checkpoint
+or component.
 """
 
 from __future__ import annotations
 
+import math
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -31,6 +33,7 @@ from .config import (
     DEFAULT_MODEL_ROOT,
     H3RunConfig,
     H3_AUDIO_SAMPLE_RATE,
+    H3_FPS,
     latent_shapes,
 )
 from .decode import VideoOutput, create_video, decode_video_tiled, save_video
@@ -44,8 +47,72 @@ from .scheduler import (
     save_latent_artifact,
 )
 from .tensor_io import load_tensor_bundle, save_tensor_bundle
-from .transformer import VISUAL_COND_TIMESTEP, KeyframeConditioning
+from .transformer import (
+    AUDIO_COND_TIMESTEP,
+    VISUAL_COND_TIMESTEP,
+    KeyframeConditioning,
+    ReferenceBlock,
+    ReferenceConditioning,
+)
 from .workflows import H3WorkflowSpec, get_workflow
+
+
+# The ref2va geometry, mirroring the MiniMaxH3ReferenceToVideo node: canvases
+# snap to 32 pixels, reference videos adapt onto a 768-short-edge canvas with
+# a 768*1344 area cap, and reference images scale down (never up) either to
+# the generation's pixel area ("match") or to a 2048 short edge ("max").
+CANVAS_MULTIPLE = 32
+BASE_SHORT_EDGE = 768
+MAX_REFERENCE_PIXELS = BASE_SHORT_EDGE * 1344
+REF_IMAGE_SHORT_EDGE = 2048
+
+
+def adapt_canvas(width: int, height: int) -> tuple[int, int]:
+    """The reference clip's canvas: 768 short edge, 768*1344 area cap, 32-multiples."""
+    ratio = width / height
+    if ratio >= 1.0:
+        nominal_w, nominal_h = BASE_SHORT_EDGE * ratio, BASE_SHORT_EDGE
+    else:
+        nominal_w, nominal_h = BASE_SHORT_EDGE, BASE_SHORT_EDGE / ratio
+    if nominal_w * nominal_h > MAX_REFERENCE_PIXELS:
+        scale = math.sqrt(MAX_REFERENCE_PIXELS / (nominal_w * nominal_h))
+        nominal_w, nominal_h = nominal_w * scale, nominal_h * scale
+    return (
+        max(CANVAS_MULTIPLE, round(nominal_w / CANVAS_MULTIPLE) * CANVAS_MULTIPLE),
+        max(CANVAS_MULTIPLE, round(nominal_h / CANVAS_MULTIPLE) * CANVAS_MULTIPLE),
+    )
+
+
+def _resize_frames(frames: torch.Tensor, width: int, height: int) -> torch.Tensor:
+    """Lanczos-stretch a ``[T, H, W, 3]`` clip to ``(width, height)`` (no crop).
+
+    Same arithmetic as the node's ``_resize(frames, cw, ch, "disabled")``.
+    """
+    if frames.ndim != 4 or frames.shape[-1] != 3:
+        raise ValueError("Reference frames must be [T, H, W, 3] pixels in [0, 1]")
+    samples = frames.permute(0, 3, 1, 2)  # [T, 3, H, W]
+    return _lanczos_resize(samples, width, height).permute(0, 2, 3, 1)
+
+
+def _reference_audio(audio: Any, sample_rate: int | None = None) -> tuple[torch.Tensor, int]:
+    """Normalize a reference audio input to a ``[1, 2, L]`` waveform + its rate.
+
+    Accepts ComfyUI's audio dict (``{"waveform": [B, C, L], "sample_rate": int}``)
+    or a raw ``[C, L]`` / ``[B, C, L]`` tensor with an explicit rate.
+    """
+    if isinstance(audio, dict):
+        waveform = audio["waveform"]
+        rate = int(audio.get("sample_rate", sample_rate or H3_AUDIO_SAMPLE_RATE))
+    else:
+        waveform = audio
+        rate = int(sample_rate or H3_AUDIO_SAMPLE_RATE)
+    if not isinstance(waveform, torch.Tensor) or waveform.ndim < 2:
+        raise ValueError("Reference audio must carry a [C, L] or [B, C, L] waveform")
+    if waveform.ndim == 2:
+        waveform = waveform.unsqueeze(0)
+    if waveform.shape[-2] == 1:  # a mono file is duplicated to stereo
+        waveform = waveform.repeat(1, 2, 1)
+    return waveform[:1].to(torch.float32), rate
 
 
 @dataclass
@@ -64,6 +131,35 @@ class ResolvedKeyframe:
             "resolved_frame_index": int(self.resolved_frame_index),
             "latent": self.latent.detach().cpu() if isinstance(self.latent, torch.Tensor) else None,
             "image": image,
+        }
+
+
+@dataclass
+class ResolvedReference:
+    """One ref2va reference, in request order.
+
+    ``item`` is the presentation entry the Qwen conditioner sees (an image's
+    pixels, a video's 2 fps frame copies + timestamps, or an audio label);
+    ``block`` is the DiT payload block its VAE latents pack into (``None``
+    when the matching VAE is absent — text-only reference conditioning).
+    ``geometry`` records the node's sizing arithmetic for inspection.
+    """
+
+    kind: str  # "image" | "video" | "audio"
+    item: dict[str, Any]
+    block: ReferenceBlock | None = None
+    geometry: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def type_name(self) -> str:
+        return self.kind
+
+    def describe(self) -> dict[str, Any]:
+        """A JSON-friendly summary of the reference (for status / reports)."""
+        return {
+            "kind": self.kind,
+            "block": None if self.block is None else self.block.kind,
+            "geometry": self.geometry,
         }
 
 
@@ -280,11 +376,177 @@ class H3Pipeline:
         return keyframes
 
     @torch.inference_mode()
+    def _encode_ref_audio(self, audio_vae, audio: Any) -> tuple[torch.Tensor, int]:
+        """Resample a reference soundtrack to the audio VAE's rate and encode it.
+
+        Returns ``(latent [1, 32, 2, T], T)``; mirrors the node's
+        ``_encode_ref_audio`` (``comfy.audio.resample`` + ``vae.encode``).
+        """
+        waveform, rate = _reference_audio(audio)
+        vae_rate = int(getattr(audio_vae, "sample_rate", H3_AUDIO_SAMPLE_RATE))
+        if rate != vae_rate:
+            from .audio_vae import resample_waveform
+
+            waveform = resample_waveform(waveform, rate, vae_rate)
+        latent = audio_vae.encode(waveform.to(self.device))
+        return latent.cpu(), int(latent.shape[-1])
+
+    def _reference_vae(self, name: str):
+        """The registered VAE, or None when a request is text-only references."""
+        try:
+            component = self.component(name)
+        except Exception:  # pragma: no cover - unregistered component
+            return None
+        return component if callable(getattr(component, "encode", None)) else None
+
+    @torch.inference_mode()
+    def encode_references(
+        self,
+        ref_images: Sequence[torch.Tensor] | None = None,
+        ref_videos: Sequence[torch.Tensor] | None = None,
+        ref_video_audios: Sequence[Any] | None = None,
+        ref_audios: Sequence[Any] | None = None,
+        ref_image_size: str = "match",
+    ) -> tuple[ResolvedReference, ...]:
+        """Resolve the request's references onto their canvases and encode them.
+
+        Follows ``MiniMaxH3ReferenceToVideo.execute`` exactly: images in slot
+        order (sized ``"match"`` to the generation's pixel area or ``"max"`` to
+        a 2048 short edge, aspect-preserving and down-only), then videos on
+        their ``adapt_canvas`` (a soundtrack's ``<Audio j>`` label emitted
+        before its ``<Video k>``), then standalone audio. Only the first image
+        of each input is used. With the video VAE / audio VAE registered, each
+        reference also becomes a DiT payload block; without them the
+        presentation alone conditions the run.
+        """
+        if ref_image_size not in ("match", "max"):
+            raise ValueError("ref_image_size must be 'match' or 'max'")
+        width, height = self.config.width, self.config.height
+        frame_count = self.config.frame_count
+        video_vae = self._reference_vae("video_vae")
+        audio_vae = self._reference_vae("audio_vae")
+        references: list[ResolvedReference] = []
+        # Both VAEs stage at once (the encoder weights are small; the stage
+        # releases them afterwards, like every other pipeline stage).
+        vae_names = [
+            name
+            for name, vae in (("video_vae", video_vae), ("audio_vae", audio_vae))
+            if vae is not None
+        ]
+        with self.stage(*vae_names):
+
+            for image in ref_images or ():
+                if image is None:
+                    continue
+                if image.ndim == 4:
+                    image = image[0]  # only the first image of each input batch
+                if image.ndim != 3 or image.shape[-1] != 3:
+                    raise ValueError("A reference image must be [H, W, 3] pixels in [0, 1]")
+                image = image.detach().cpu()
+                image_height, image_width = image.shape[0], image.shape[1]
+                if ref_image_size == "match":
+                    scale = min(1.0, math.sqrt((width * height) / (image_width * image_height)))
+                else:
+                    scale = min(1.0, REF_IMAGE_SHORT_EDGE / min(image_width, image_height))
+                target_w = max(CANVAS_MULTIPLE, round(image_width * scale / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
+                target_h = max(CANVAS_MULTIPLE, round(image_height * scale / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
+                resized = _resize_frames(image.unsqueeze(0), target_w, target_h)[0]
+                block = None
+                if video_vae is not None:
+                    latent = video_vae.encode(resized.to(self.device))
+                    block = ReferenceBlock(kind="image", latent=latent.cpu())
+                references.append(
+                    ResolvedReference(
+                        kind="image",
+                        item={"type": "image", "data": resized},
+                        block=block,
+                        geometry={"size": (target_w, target_h), "ref_image_size": ref_image_size},
+                    )
+                )
+
+            soundtracks = list(ref_video_audios or [])
+            for index, frames in enumerate(ref_videos or ()):
+                if frames is None:
+                    continue
+                if frames.ndim != 4 or frames.shape[-1] != 3:
+                    raise ValueError("A reference video must be [T, H, W, 3] frames in [0, 1]")
+                frames = frames.detach().cpu()
+                soundtrack = soundtracks[index] if index < len(soundtracks) else None
+                source_height, source_width = frames.shape[1], frames.shape[2]
+                canvas_w, canvas_h = adapt_canvas(source_width, source_height)
+                if source_width * source_height < canvas_w * canvas_h:
+                    # a small clip keeps its own (32-multiple) size
+                    canvas_w = max(CANVAS_MULTIPLE, round(source_width / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
+                    canvas_h = max(CANVAS_MULTIPLE, round(source_height / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
+                resized = _resize_frames(frames, canvas_w, canvas_h)
+                if resized.shape[0] > frame_count:
+                    resized = resized[:frame_count]
+                count = resized.shape[0]
+                if count < 5:
+                    raise ValueError("MiniMax H3 reference videos need at least 5 frames (~0.2s at 24 fps)")
+                while count % 17 != 5:
+                    count -= 1
+                resized = resized[:count]
+                audio_latent = None
+                if soundtrack is not None:
+                    # the soundtrack gets its own <Audio j> label, before <Video k>
+                    references.append(ResolvedReference(kind="audio", item={"type": "audio"}))
+                    if audio_vae is not None:
+                        audio_latent, _ = self._encode_ref_audio(audio_vae, soundtrack)
+                # Qwen sees the video at 2 fps with timestamps
+                sample_idx = list(range(0, resized.shape[0], H3_FPS // 2))
+                qwen_frames = resized[sample_idx]
+                block = None
+                if video_vae is not None:
+                    latent = video_vae.encode(resized.to(self.device))
+                    kind = "video_audio" if audio_latent is not None else "video"
+                    block = ReferenceBlock(
+                        kind=kind, latent=latent.cpu(), audio_latent=audio_latent
+                    )
+                references.append(
+                    ResolvedReference(
+                        kind="video",
+                        item={
+                            "type": "video",
+                            "data": qwen_frames,
+                            "timestamps": [i / 2.0 for i in range(len(sample_idx))],
+                        },
+                        block=block,
+                        geometry={
+                            "canvas": (canvas_w, canvas_h),
+                            "frames": int(resized.shape[0]),
+                            "qwen_frames": len(sample_idx),
+                            "soundtrack": soundtrack is not None,
+                        },
+                    )
+                )
+
+            for audio in ref_audios or ():
+                if audio is None:
+                    continue
+                audio_latent = None
+                if audio_vae is not None:
+                    audio_latent, ref_audio_t = self._encode_ref_audio(audio_vae, audio)
+                    block: ReferenceBlock | None = ReferenceBlock(kind="audio", audio_latent=audio_latent)
+                else:
+                    ref_audio_t, block = 0, None
+                references.append(
+                    ResolvedReference(
+                        kind="audio",
+                        item={"type": "audio"},
+                        block=block,
+                        geometry={"ref_audio_t": ref_audio_t},
+                    )
+                )
+        return tuple(references)
+
+    @torch.inference_mode()
     def encode_conditioning(
         self,
         prompt: str | None = None,
         *,
         keyframes: Sequence[ResolvedKeyframe] | None = None,
+        refs: Sequence[ResolvedReference] | None = None,
         save_to: str | Path | None = None,
     ) -> Conditioning:
         """Run the text encoder and detach its hidden state to host memory.
@@ -292,12 +554,22 @@ class H3Pipeline:
         With `keyframes` (fl2va) the prompt presentation carries the Qwen3-VL
         vision blocks of each keyframe ahead of the prompt verbatim, and the
         returned conditioning carries the per-row modality tags, the condition
-        latents and the anchor indices for the denoise payload.
+        latents and the anchor indices for the denoise payload. With `refs`
+        (ref2va) the presentation is the ordered reference mix — images, videos
+        (each soundtrack's label right before its video) then standalone audio
+        — followed by the prompt verbatim, and the conditioning carries the
+        reference blocks' latents and geometry for the packed layout.
         """
         prompt = prompt if prompt is not None else self.config.prompt
         images = [keyframe.image for keyframe in keyframes] if keyframes else None
+        ref_items = [reference.item for reference in refs] if refs else None
         with self.stage("text_encoder") as (encoder,):
-            encoded = encoder.encode(prompt, images=images) if images else encoder.encode(prompt)
+            if ref_items:
+                encoded = encoder.encode(prompt, ref_items=ref_items)
+            elif images:
+                encoded = encoder.encode(prompt, images=images)
+            else:
+                encoded = encoder.encode(prompt)
         embeddings = encoded["embeddings"]
         if not isinstance(embeddings, torch.Tensor) or embeddings.ndim != 3:
             raise ValueError("The text encoder must return [1, tokens, width] embeddings")
@@ -323,6 +595,19 @@ class H3Pipeline:
             # The canvas-sized keyframes ride the boundary too, so a later
             # stage (or a resumed run) can rebuild the presentation from it.
             payload["keyframe_images"] = [keyframe.image.detach().cpu() for keyframe in keyframes]
+        if refs:
+            # The reference blocks (their latents and noise-augmentation
+            # levels) ride the .npz boundary, so a ref2va run can resume
+            # without re-encoding the references.
+            conditioning_refs = ReferenceConditioning(
+                blocks=[reference.block for reference in refs if reference.block is not None],
+                token_tags=token_tags.detach().cpu() if isinstance(token_tags, torch.Tensor) else None,
+                visual_cond_noise_aug=VISUAL_COND_TIMESTEP,
+                audio_cond_noise_aug=AUDIO_COND_TIMESTEP,
+                seed=self.config.seed,
+            )
+            payload["refs"] = conditioning_refs.to_payload()
+            payload["reference_summary"] = [reference.describe() for reference in refs]
         conditioning = Conditioning(
             prompt=prompt,
             embeddings=embeddings.detach().cpu(),
@@ -349,6 +634,7 @@ class H3Pipeline:
         steps: int | None = None,
         seed: int | None = None,
         keyframes: Sequence[ResolvedKeyframe] | None = None,
+        refs: Sequence[ResolvedReference] | None = None,
         checkpoint_dir: str | Path | None = None,
         artifact_dir: str | Path | None = None,
         on_step=None,
@@ -359,7 +645,10 @@ class H3Pipeline:
         With `keyframes` (fl2va) their condition latents, per-token text tags
         and noise-augmentation level ride in the packed sequence right after
         the text span, pinned at their own timestep: the sampler's latents stay
-        pure generated rows, so the anchors survive every step untouched.
+        pure generated rows, so the anchors survive every step untouched. With
+        `refs` (ref2va) the reference blocks pack between the text span and the
+        targets, advance the target timeline, and are rebuilt from their
+        payload latents every step, pinned at their own timesteps as well.
         """
         steps = self.config.steps if steps is None else steps
         seed = self.config.seed if seed is None else seed
@@ -380,6 +669,7 @@ class H3Pipeline:
             conditioning.embeddings if isinstance(conditioning, Conditioning) else conditioning["embeddings"]
         )
         keyframe_payload = self._keyframe_conditioning(conditioning, keyframes, seed)
+        reference_payload = self._reference_conditioning(conditioning, refs, seed)
         residency = None
         try:
             transformer.load(self.device)
@@ -393,7 +683,7 @@ class H3Pipeline:
             def model_fn(video, audio, sigma, _cond):
                 return transformer.denoise(
                     video, audio, sigma, prepared, residency,
-                    prefetch=self.prefetch, keyframes=keyframe_payload,
+                    prefetch=self.prefetch, keyframes=keyframe_payload, refs=reference_payload,
                 )
 
             sigmas = beta_sigma_schedule(steps, self.config.video_shift)
@@ -481,6 +771,44 @@ class H3Pipeline:
             return None
         return KeyframeConditioning.from_payload(saved, token_tags)
 
+    def _reference_conditioning(
+        self,
+        conditioning: Conditioning | dict[str, Any],
+        refs: Sequence[ResolvedReference] | None,
+        seed: int,
+    ) -> ReferenceConditioning | None:
+        """Build the denoise payload's reference conditioning.
+
+        Explicit `refs` win; otherwise a saved conditioning payload (the .npz
+        boundary, or a resumed checkpoint) carries the reference blocks, the
+        per-token tags and the noise-augmentation levels, so a ref2va run can
+        resume without re-encoding the references.
+        """
+        if refs is not None:
+            blocks = [reference.block for reference in refs if reference.block is not None]
+            if not blocks:
+                # Text-only references: the presentation conditions the run,
+                # but no reference rows pack into the layout.
+                return None
+            token_tags = self._conditioning_token_tags(conditioning)
+            return ReferenceConditioning(
+                blocks=blocks,
+                token_tags=token_tags,
+                visual_cond_noise_aug=VISUAL_COND_TIMESTEP,
+                audio_cond_noise_aug=AUDIO_COND_TIMESTEP,
+                seed=seed,
+            )
+        if isinstance(conditioning, Conditioning):
+            payload = conditioning.payload
+            token_tags = conditioning.token_tags
+        else:
+            payload = conditioning.get("payload", {})
+            token_tags = conditioning.get("token_tags")
+        saved = payload.get("refs") if isinstance(payload, dict) else None
+        if not saved or not saved.get("blocks"):
+            return None
+        return ReferenceConditioning.from_payload(saved, token_tags)
+
     @staticmethod
     def _conditioning_token_tags(conditioning: Conditioning | dict[str, Any]) -> torch.Tensor | None:
         if isinstance(conditioning, Conditioning):
@@ -505,6 +833,7 @@ class H3Pipeline:
         loaded = load_sampling_checkpoint(checkpoint, resume_device)
         conditioning = Conditioning.from_payload(loaded["conditioning"])
         keyframe_payload = self._keyframe_conditioning(conditioning, None, self.config.seed)
+        reference_payload = self._reference_conditioning(conditioning, None, self.config.seed)
         residency = None
         try:
             prepared = transformer.prepare_conditioning(conditioning.embeddings.to(self.device))
@@ -517,7 +846,7 @@ class H3Pipeline:
             def model_fn(video, audio, sigma, _cond):
                 return transformer.denoise(
                     video, audio, sigma, prepared, residency,
-                    prefetch=self.prefetch, keyframes=keyframe_payload,
+                    prefetch=self.prefetch, keyframes=keyframe_payload, refs=reference_payload,
                 )
 
             states = list(
@@ -600,6 +929,11 @@ class H3Pipeline:
         seed: int | None = None,
         first_frame: torch.Tensor | None = None,
         last_frame: torch.Tensor | None = None,
+        ref_images: Sequence[torch.Tensor] | None = None,
+        ref_videos: Sequence[torch.Tensor] | None = None,
+        ref_video_audios: Sequence[Any] | None = None,
+        ref_audios: Sequence[Any] | None = None,
+        ref_image_size: str = "match",
         conditioning_file: str | Path | None = None,
         checkpoint_dir: str | Path | None = None,
         artifact_dir: str | Path | None = None,
@@ -610,29 +944,58 @@ class H3Pipeline:
 
         A `t2va` pipeline takes no frames; an `fl2va` one needs at least one of
         `first_frame` / `last_frame`, and resolves + encodes them before the
-        conditioning so the presentation and the condition latents agree.
+        conditioning so the presentation and the condition latents agree. A
+        `ref2va` one takes its own arguments (`ref_images`, `ref_videos`,
+        `ref_video_audios`, `ref_audios`, `ref_image_size`), resolves + encodes
+        them (and rejects keyframes, symmetric with fl2va's error case).
         """
         # Validate the request against the workflow before any stage runs:
-        # t2va rejects keyframes, fl2va requires at least one.
+        # t2va rejects keyframes, fl2va requires at least one, ref2va rejects
+        # keyframes and references on the other two.
         self.workflow.resolve_anchors(first_frame, last_frame)
+        if not self.workflow.refs and any(
+            request is not None
+            for request in (ref_images, ref_videos, ref_video_audios, ref_audios)
+        ):
+            raise ValueError(
+                f"The {self.workflow.name} workflow takes no references; use workflow='ref2va' for "
+                "reference conditioning"
+            )
         if (conditioning_file and Path(conditioning_file).is_file()
-                and first_frame is None and last_frame is None):
-            # Only a frame-less request may resume from the saved conditioning:
-            # supplying a keyframe (or a different one) means the presentation
-            # and the condition latents on disk no longer match the request.
+                and first_frame is None and last_frame is None
+                and not any(
+                    request is not None
+                    for request in (ref_images, ref_videos, ref_video_audios, ref_audios)
+                )):
+            # Only a request without fresh inputs may resume from the saved
+            # conditioning: supplying a keyframe (or a different one) means the
+            # presentation and the condition latents on disk no longer match.
             conditioning = Conditioning.load(conditioning_file, self.device)
             keyframes = self._keyframes_from_conditioning(conditioning, None, None)
+            references = self._refs_from_conditioning(conditioning)
         else:
             if self.workflow.keyframes:
                 keyframes = self.encode_keyframes(first_frame, last_frame)
             else:
                 keyframes = None
-            conditioning = self.encode_conditioning(prompt, keyframes=keyframes, save_to=conditioning_file)
+            if self.workflow.refs and any(
+                request is not None
+                for request in (ref_images, ref_videos, ref_video_audios, ref_audios)
+            ):
+                references = self.encode_references(
+                    ref_images, ref_videos, ref_video_audios, ref_audios, ref_image_size
+                )
+            else:
+                references = None
+            conditioning = self.encode_conditioning(
+                prompt, keyframes=keyframes, refs=references, save_to=conditioning_file
+            )
         latents = self.denoise(
             conditioning,
             steps=steps,
             seed=seed,
             keyframes=keyframes,
+            refs=references,
             checkpoint_dir=checkpoint_dir,
             artifact_dir=artifact_dir,
             on_step=on_step,
@@ -642,10 +1005,38 @@ class H3Pipeline:
         return {
             "conditioning": conditioning,
             "keyframes": keyframes,
+            "references": references,
             "latents": latents,
             "decoded": decoded,
             "output_path": output,
         }
+
+    def _refs_from_conditioning(self, conditioning: Conditioning) -> tuple[ResolvedReference, ...] | None:
+        """Rebuild the request's references from a saved conditioning payload.
+
+        The presentation is baked into the saved embeddings, so only the DiT
+        blocks (their latents and geometry) ride the boundary back.
+        """
+        payload = conditioning.payload if isinstance(conditioning.payload, dict) else {}
+        saved = payload.get("refs")
+        if not saved or not saved.get("blocks"):
+            return None
+        summary = payload.get("reference_summary") or []
+        references = []
+        blocks = saved["blocks"]
+        for index, block in enumerate(blocks):
+            geometry = summary[index]["geometry"] if index < len(summary) else {}
+            kind = block["kind"]
+            resolved_kind = "audio" if kind == "audio" else "image" if kind == "image" else "video"
+            references.append(
+                ResolvedReference(
+                    kind=resolved_kind,
+                    item={"type": resolved_kind},
+                    block=ReferenceBlock.from_payload(block),
+                    geometry=geometry,
+                )
+            )
+        return tuple(references)
 
     def _keyframes_from_conditioning(self, conditioning: Conditioning, first_frame, last_frame):
         """Rebuild the request's keyframes from a saved conditioning payload.
@@ -700,6 +1091,21 @@ class H3FL2VAPipeline(H3Pipeline):
 
     def __init__(self, *args, **kwargs) -> None:
         kwargs["workflow"] = "fl2va"
+        super().__init__(*args, **kwargs)
+
+
+class H3ReferenceToVideoPipeline(H3Pipeline):
+    """The ref2va (omni-reference) convenience pipeline.
+
+    A thin subclass that only pins the workflow: identical components,
+    checkpoint and denoise loop — the reference conditioning is what differs
+    (see ``workflows.py``). Its ``run``/``encode_*`` stages take the
+    ``ref_images`` / ``ref_videos`` / ``ref_video_audios`` / ``ref_audios``
+    arguments (the same mix ``MiniMaxH3ReferenceToVideo`` consumes).
+    """
+
+    def __init__(self, *args, **kwargs) -> None:
+        kwargs["workflow"] = "ref2va"
         super().__init__(*args, **kwargs)
 
 

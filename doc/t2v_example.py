@@ -35,7 +35,7 @@ def main() -> int:
     )
     print(f"device: {'cuda' if torch.cuda.is_available() else 'cpu'}")
 
-    output_dir = Path("output")
+    output_dir = Path("_output")
     pipeline = H3Pipeline(
         config=config,
         device="cuda" if torch.cuda.is_available() else "cpu",
